@@ -1,0 +1,17 @@
+package com.krikbuzz.match;
+
+public enum ExtraType {
+    NONE,
+    WIDE,
+    NO_BALL,
+    BYE,
+    LEG_BYE;
+
+    public boolean isLegalDelivery() {
+        return this != WIDE && this != NO_BALL;
+    }
+
+    public boolean countsAgainstBowler() {
+        return this == NONE || this == WIDE || this == NO_BALL;
+    }
+}
