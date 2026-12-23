@@ -1,0 +1,25 @@
+# Build outputs
+backend/target/
+*.jar
+*.war
+*.class
+
+# IDEs
+.idea/
+.vscode/
+*.iml
+
+# Internal design/planning docs (kept locally, excluded from repo)
+CONTRACT.md
+DESIGN.md
+WALKTHROUGH_GUIDE.md
+
+# Frontend
+node_modules/
+dist/
+
+# Env & logs
+.env
+.env.*
+*.log
+tmp-audio-*.wav

@@ -1,0 +1,7 @@
+.git/
+.env
+*.log
+tmp-audio-*.wav
+backend/target/
+frontend/node_modules/
+frontend/dist/
