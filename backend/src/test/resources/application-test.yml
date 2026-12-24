@@ -1,0 +1,9 @@
+krikbuzz:
+  simulator:
+    enabled: false
+
+app:
+  seed:
+    enabled: true
+  gemini:
+    api-key: ""
