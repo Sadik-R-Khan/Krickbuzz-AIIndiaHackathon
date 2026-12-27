@@ -29,6 +29,7 @@ import org.springframework.web.client.RestClient;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -107,14 +108,17 @@ public class GeminiService {
         String devanagari = TtsService.stripOverPrefix(buildFallbackDevanagariCommentary(ball));
 
         if (event.generateAi() && properties.gemini().hasApiKey()) {
+            long startMs = System.currentTimeMillis();
             String prompt = buildTripleCommentaryPrompt(ball);
-            Optional<String> raw = callModel(commentaryModel, commentaryCooldownUntilMs, prompt, 0.25, 360);
+            Optional<String> raw = callModel(commentaryModel, commentaryCooldownUntilMs, prompt, 0.4, 180, true);
+            long elapsedMs = System.currentTimeMillis() - startMs;
             if (raw.isPresent()) {
                 String[] triple = parseTripleCommentary(objectMapper, raw.get(), ball);
                 if (triple != null) {
                     english = triple[0];
                     hinglish = triple[1];
                     devanagari = TtsService.stripOverPrefix(triple[2]);
+                    log.info("Commentary generated via {} for seq {} in {}ms", commentaryModel, ball.seq(), elapsedMs);
                 }
             }
         } else if (!event.generateAi()) {
@@ -334,11 +338,11 @@ public class GeminiService {
     }
 
     private Optional<String> callGemini(String prompt, double temperature) {
-        return callModel(properties.gemini().model(), mainModelCooldownUntilMs, prompt, temperature, 180);
+        return callModel(properties.gemini().model(), mainModelCooldownUntilMs, prompt, temperature, 180, false);
     }
 
     private Optional<String> callGemini(String prompt, double temperature, int maxOutputTokens) {
-        return callModel(properties.gemini().model(), mainModelCooldownUntilMs, prompt, temperature, maxOutputTokens);
+        return callModel(properties.gemini().model(), mainModelCooldownUntilMs, prompt, temperature, maxOutputTokens, false);
     }
 
     private Optional<String> callModel(
@@ -346,7 +350,8 @@ public class GeminiService {
             AtomicLong cooldownUntilMs,
             String prompt,
             double temperature,
-            int maxOutputTokens
+            int maxOutputTokens,
+            boolean minimalThinking
     ) {
         long now = System.currentTimeMillis();
         long until = cooldownUntilMs.get();
@@ -356,16 +361,20 @@ public class GeminiService {
         }
         try {
             AppProperties.Gemini cfg = properties.gemini();
+            Map<String, Object> genConfig = new LinkedHashMap<>();
+            genConfig.put("temperature", temperature);
+            genConfig.put("maxOutputTokens", maxOutputTokens);
+            if (minimalThinking) {
+                // Disable default thinking tokens on Gemma 4 for ~1s commentary latency
+                genConfig.put("thinkingConfig", Map.of("thinkingLevel", "MINIMAL"));
+            }
             // Gemma-safe request format: single user content part, no systemInstruction or responseMimeType
             Map<String, Object> body = Map.of(
                     "contents", List.of(Map.of(
                             "role", "user",
                             "parts", List.of(Map.of("text", prompt))
                     )),
-                    "generationConfig", Map.of(
-                            "temperature", temperature,
-                            "maxOutputTokens", maxOutputTokens
-                    )
+                    "generationConfig", genConfig
             );
 
             JsonNode root = geminiRestClient.post()
@@ -407,14 +416,18 @@ public class GeminiService {
         return """
                 Return ONLY a raw JSON object {"en":"...","hinglish":"...","hinglishDevanagari":"..."} with no markdown fences.
                 Write ONE punchy TV broadcast sentence (strictly 8-14 words) with natural punctuation (!, —, ...) strictly from this ball's data.
+                RULES:
+                - NEVER use ALL-CAPS words like FOUR, SIX, WICKET, OUT, CHAUKA, CHHAKKA. Use energetic Title/Sentence case ("What a shot! Four runs!", "Massive six!", "Wicket! Clean bowled!", "अरे वाह! शानदार चौका!").
+                - NEVER write "run(s)". Use exact singular/plural ("1 run" vs "2 runs").
                 - "en": crisp broadcast English starting with "%d.%d ".
                 - "hinglish": energetic Romanized Indian broadcast Hinglish starting with "%d.%d ".
-                - "hinglishDevanagari": the EXACT SAME Hinglish sentence written in natural Devanagari Hindi mixed with standard English cricket terms (four, six, cover, yorker, out, dot ball, player names), NO numeric over prefix.
+                - "hinglishDevanagari": the EXACT SAME Hinglish sentence in natural Devanagari Hindi mixed with Title/lowercase English cricket terms (four, six, cover, yorker, out, player names), NO numeric over prefix.
                 Do NOT invent any facts not listed below.
-                Over %d.%d | Bowler: %s | Batsman: %s | RunsBat: %d | Extras: %d (%s) | Wicket: %s%s
+                Ball seq=%d | Over %d.%d | Bowler: %s | Batsman: %s | RunsBat: %d | Extras: %d (%s) | Wicket: %s%s
                 """.formatted(
                 displayOver, ball.ballInOver(),
                 displayOver, ball.ballInOver(),
+                ball.seq(),
                 displayOver, ball.ballInOver(),
                 ball.bowler(),
                 ball.batsman(),
@@ -463,88 +476,259 @@ public class GeminiService {
         }
     }
 
+    private static String pick(long seq, String... options) {
+        return options[Math.floorMod((int) seq, options.length)];
+    }
+
+    private static String runWord(int count) {
+        return count == 1 ? "1 run" : count + " runs";
+    }
+
+    private static String humanDismissal(BallDto ball) {
+        if (ball.wicketType() == null) return "out";
+        return ball.wicketType().name().toLowerCase(Locale.ROOT).replace('_', ' ');
+    }
+
     static String buildFallbackCommentary(BallDto ball) {
         String label = Math.max(0, ball.over() - 1) + "." + ball.ballInOver();
+        String bt = ball.batsman();
+        String bw = ball.bowler();
+        long s = ball.seq();
+
         if (ball.isWicket()) {
-            return label + " WICKET! " + ball.bowler() + " strikes — " + ball.batsman()
-                    + " is out (" + ball.wicketType() + ")!";
+            String d = humanDismissal(ball);
+            return label + " " + pick(s,
+                    "Wicket! " + bw + " strikes — " + bt + " is " + d + "!",
+                    "Huge breakthrough! " + bw + " sends " + bt + " back (" + d + ")!",
+                    "Got him! " + bt + " departs " + d + " off " + bw + "!",
+                    "Drama out there! " + bw + " gets " + bt + " — " + d + "!"
+            );
         }
+        // Check ALL extras BEFORE checking runsBat == 0 (fixes 1lb/1b mislabeled as dot ball)
         if (ball.extrasType() == ExtraType.WIDE) {
-            return label + " Wide ball from " + ball.bowler() + " — " + ball.extrasRuns() + " extra!";
+            return label + " " + pick(s,
+                    "Wide ball from " + bw + " — " + runWord(ball.extrasRuns()) + " extra!",
+                    bw + " strays down the line — wide, " + runWord(ball.extrasRuns()) + " added!",
+                    "Too wide from " + bw + ", umpire signals " + runWord(ball.extrasRuns()) + "!",
+                    "Extra gift from " + bw + " — wide costs " + runWord(ball.extrasRuns()) + "."
+            );
         }
         if (ball.extrasType() == ExtraType.NO_BALL) {
-            return label + " No ball! " + ball.totalRuns() + " run(s) added off " + ball.bowler() + ".";
+            return label + " " + pick(s,
+                    "No ball! " + bw + " oversteps — " + runWord(ball.totalRuns()) + " added!",
+                    "Free hit coming! No ball from " + bw + ", " + runWord(ball.totalRuns()) + " scored!",
+                    "Overstepped! " + runWord(ball.totalRuns()) + " on the board from " + bw + "!",
+                    "Big error by " + bw + " — no ball gives " + runWord(ball.totalRuns()) + "!"
+            );
+        }
+        if (ball.extrasType() == ExtraType.LEG_BYE) {
+            return label + " " + pick(s,
+                    "Leg bye! Off the pads of " + bt + " for " + runWord(ball.extrasRuns()) + "!",
+                    "Deflected off " + bt + "'s pad — " + runWord(ball.extrasRuns()) + " leg bye!",
+                    "Quick leg bye taken by " + bt + " off " + bw + " — " + runWord(ball.extrasRuns()) + ".",
+                    "Clips the pad and away — " + runWord(ball.extrasRuns()) + " leg bye!"
+            );
+        }
+        if (ball.extrasType() == ExtraType.BYE) {
+            return label + " " + pick(s,
+                    "Bye! Past the keeper for " + runWord(ball.extrasRuns()) + "!",
+                    "Sneaky bye stolen by " + bt + " — " + runWord(ball.extrasRuns()) + " added!",
+                    "Missed everything, " + runWord(ball.extrasRuns()) + " bye off " + bw + ".",
+                    "Good hustle — " + runWord(ball.extrasRuns()) + " bye on the board!"
+            );
         }
         return switch (ball.runsBat()) {
-            case 6 -> label + " SIX! " + ball.batsman() + " launches " + ball.bowler() + " miles over!";
-            case 4 -> label + " FOUR! " + ball.batsman() + " cracks " + ball.bowler() + " to the fence!";
-            case 0 -> label + " Dot ball — " + ball.bowler() + " keeps " + ball.batsman() + " quiet.";
-            default -> label + " " + ball.batsman() + " tucks " + ball.runsBat() + " run(s) off " + ball.bowler() + ".";
+            case 6 -> label + " " + pick(s,
+                    "Massive six! " + bt + " launches " + bw + " high into the stands!",
+                    "What a strike! Six runs off " + bw + " by " + bt + "!",
+                    "All the way! " + bt + " clears the rope off " + bw + "!",
+                    "Clean hit! " + bt + " sends " + bw + " sailing for six!"
+            );
+            case 4 -> label + " " + pick(s,
+                    "What a shot! Four runs as " + bt + " cracks " + bw + "!",
+                    "Crisp boundary! " + bt + " finds the fence off " + bw + "!",
+                    "Races away for four! Classy timing from " + bt + "!",
+                    "Pierced the gap! Four runs off " + bw + " by " + bt + "!"
+            );
+            case 0 -> label + " " + pick(s,
+                    "Dot ball — " + bw + " keeps " + bt + " quiet.",
+                    "Solid defence by " + bt + " — no run off " + bw + ".",
+                    "Tight line from " + bw + ", straight back for no run.",
+                    "Pressure builds! Another dot ball from " + bw + " to " + bt + "."
+            );
+            case 1 -> label + " " + pick(s,
+                    bt + " tucks " + bw + " into the gap for 1 run.",
+                    "Smart single — " + bt + " rotates strike off " + bw + ".",
+                    "Quick 1 run pushed into mid-wicket by " + bt + ".",
+                    "Easy single taken by " + bt + " off " + bw + "."
+            );
+            default -> label + " " + pick(s,
+                    bt + " threads it away for " + runWord(ball.runsBat()) + " off " + bw + "!",
+                    "Sharp running! " + bt + " picks up " + runWord(ball.runsBat()) + "!",
+                    "Worked neatly into the deep for " + runWord(ball.runsBat()) + " by " + bt + ".",
+                    "Good placement by " + bt + " — " + runWord(ball.runsBat()) + " added off " + bw + "!"
+            );
         };
     }
 
     static String buildFallbackHinglishCommentary(BallDto ball) {
         String label = Math.max(0, ball.over() - 1) + "." + ball.ballInOver();
+        String bt = ball.batsman();
+        String bw = ball.bowler();
+        long s = ball.seq();
+
         if (ball.isWicket()) {
-            String dismissal = ball.wicketType() != null ? ball.wicketType().name() : "OUT";
-            return label + " ARRE WICKET! " + ball.bowler() + " ne " + ball.batsman()
-                    + " ko " + dismissal + " kiya!";
+            String d = humanDismissal(ball);
+            return label + " " + pick(s,
+                    "Arre wicket! " + bw + " ne " + bt + " ko " + d + " kiya!",
+                    "Bada jhatka! " + bt + " pavillion wapas — " + d + "!",
+                    "Out! " + bw + " ki kamaal ball, " + bt + " chalke gaye!",
+                    "Zabardast breakthrough! " + bw + " ne " + bt + " ka wicket udaaya!"
+            );
         }
         if (ball.extrasType() == ExtraType.WIDE) {
-            return label + " Wide ball! " + ball.bowler() + " ki line bhatki — "
-                    + ball.extrasRuns() + " extra!";
+            return label + " " + pick(s,
+                    "Wide ball! " + bw + " ki line bhatki — " + runWord(ball.extrasRuns()) + " extra!",
+                    "Bahar daali ball " + bw + " ne — wide, " + runWord(ball.extrasRuns()) + " mila!",
+                    "Umpire ke haath khule — wide ball, " + runWord(ball.extrasRuns()) + " extra!",
+                    "Galti kar gaye " + bw + " — wide se " + runWord(ball.extrasRuns()) + " free!"
+            );
         }
         if (ball.extrasType() == ExtraType.NO_BALL) {
-            return label + " No ball! " + ball.bowler() + " ki galti — "
-                    + ball.totalRuns() + " run mile!";
+            return label + " " + pick(s,
+                    "No ball! " + bw + " ki galti — " + runWord(ball.totalRuns()) + " mile!",
+                    "Overstep! " + bw + " se no ball — " + runWord(ball.totalRuns()) + " board par!",
+                    "Arre no ball! Ab free hit — " + runWord(ball.totalRuns()) + " jud gaye!",
+                    "Line cross kar gaye " + bw + " — " + runWord(ball.totalRuns()) + " extra mile!"
+            );
         }
-        if (ball.extrasType() == ExtraType.BYE || ball.extrasType() == ExtraType.LEG_BYE) {
-            return label + " Extra " + ball.extrasRuns() + " run — " + ball.batsman()
-                    + " ne daud kar chura liya!";
+        if (ball.extrasType() == ExtraType.LEG_BYE) {
+            return label + " " + pick(s,
+                    "Leg bye! Pad se lag kar " + runWord(ball.extrasRuns()) + " mila!",
+                    bt + " ke pad se nikal gayi ball — " + runWord(ball.extrasRuns()) + " leg bye!",
+                    "Smart running! Pad par lagi aur " + runWord(ball.extrasRuns()) + " leg bye chura liya!",
+                    "Halka touch pad par — " + runWord(ball.extrasRuns()) + " leg bye jud gaya!"
+            );
+        }
+        if (ball.extrasType() == ExtraType.BYE) {
+            return label + " " + pick(s,
+                    "Bye! Keeper ko chhaka kar " + runWord(ball.extrasRuns()) + " mila!",
+                    "Tez daud " + bt + " ki — " + runWord(ball.extrasRuns()) + " bye le liya!",
+                    "Chupke se " + runWord(ball.extrasRuns()) + " bye chura liya " + bt + " ne!",
+                    "Keeper ke peeche se ball gayi — " + runWord(ball.extrasRuns()) + " bye!"
+            );
         }
         return switch (ball.runsBat()) {
-            case 6 -> label + " DHAMAKEDAR SIX! " + ball.batsman() + " ne " + ball.bowler()
-                    + " ko boundary paar bheja!";
-            case 4 -> label + " KYA SHOT, FOUR! " + ball.batsman() + " ne " + ball.bowler()
-                    + " par chauka jadda!";
-            case 0 -> label + " Dot ball — " + ball.bowler() + " ne " + ball.batsman()
-                    + " ko bandh rakha!";
-            case 1 -> label + " Quick single — " + ball.batsman()
-                    + " ne strike rotate kiya!";
-            default -> label + " Badiya running — " + ball.batsman() + " ne "
-                    + ball.runsBat() + " runs bator liye!";
+            case 6 -> label + " " + pick(s,
+                    "Dhamakedar six! " + bt + " ne " + bw + " ko boundary paar bheja!",
+                    "Arre waah! " + bt + " ka jabardast chhakka " + bw + " par!",
+                    "Seedha stand mein! " + bt + " ne lagaya laajawab six!",
+                    "Kya power hai! " + bw + " ki ball hawa mein seedha six!"
+            );
+            case 4 -> label + " " + pick(s,
+                    "Kya shot, chauka! " + bt + " ne " + bw + " par four jada!",
+                    "Shandaar timing! " + bt + " ki ball boundary line paar, four!",
+                    "Gap dhoond liya! " + bt + " ke bat se mast chauka!",
+                    "Zabardast boundary! " + bw + " ko nahi chhoda " + bt + " ne!"
+            );
+            case 0 -> label + " " + pick(s,
+                    "Dot ball — " + bw + " ne " + bt + " ko bandh rakha!",
+                    "Kasa hua spell " + bw + " ka, koi run nahi!",
+                    "Solid defence " + bt + " ka — is ball par dot!",
+                    "Dabav badh raha hai — " + bw + " ki ek aur dot ball!"
+            );
+            case 1 -> label + " " + pick(s,
+                    "Quick single — " + bt + " ne strike rotate kiya!",
+                    "Halke haath se 1 run — " + bt + " ne scoreboard chalaaya!",
+                    "Gap mein push karke " + bt + " ne liya 1 run!",
+                    "Badiya single " + bt + " ka " + bw + " ke khilaaf!"
+            );
+            default -> label + " " + pick(s,
+                    "Badiya running — " + bt + " ne " + runWord(ball.runsBat()) + " batore!",
+                    "Tez daud " + bt + " ki — " + runWord(ball.runsBat()) + " mil gaye!",
+                    "Gap mein maar kar " + runWord(ball.runsBat()) + " nikal liye!",
+                    "Kamaal placement " + bt + " ka — " + runWord(ball.runsBat()) + " off " + bw + "!"
+            );
         };
     }
 
     static String buildFallbackDevanagariCommentary(BallDto ball) {
+        String bt = ball.batsman();
+        String bw = ball.bowler();
+        long s = ball.seq();
+
         if (ball.isWicket()) {
-            String dismissal = ball.wicketType() != null ? ball.wicketType().name() : "out";
-            return "अरे wicket! " + ball.bowler() + " ने " + ball.batsman()
-                    + " को " + dismissal + " किया!";
+            String d = humanDismissal(ball);
+            return pick(s,
+                    "अरे wicket! " + bw + " ने " + bt + " को " + d + " किया!",
+                    "बड़ा झटका! " + bt + " पवेलियन वापस — " + d + "!",
+                    "ओह आउट! " + bw + " की कमाल ball, " + bt + " चलते बने!",
+                    "ज़बरदस्त breakthrough! " + bw + " ने " + bt + " का wicket उड़ाया!"
+            );
         }
         if (ball.extrasType() == ExtraType.WIDE) {
-            return "Wide ball! " + ball.bowler() + " की line भटकी — "
-                    + ball.extrasRuns() + " extra!";
+            return pick(s,
+                    "Wide ball! " + bw + " की line भटकी — " + runWord(ball.extrasRuns()) + " extra!",
+                    "बाहर डाली ball " + bw + " ने — wide, " + runWord(ball.extrasRuns()) + " मिला!",
+                    "Umpire के हाथ खुले — wide ball, " + runWord(ball.extrasRuns()) + " extra!",
+                    "गलती कर गए " + bw + " — wide से " + runWord(ball.extrasRuns()) + " free!"
+            );
         }
         if (ball.extrasType() == ExtraType.NO_BALL) {
-            return "No ball! " + ball.bowler() + " की गलती — "
-                    + ball.totalRuns() + " run मिले!";
+            return pick(s,
+                    "No ball! " + bw + " की गलती — " + runWord(ball.totalRuns()) + " मिले!",
+                    "Overstep! " + bw + " से no ball — " + runWord(ball.totalRuns()) + " board पर!",
+                    "अरे no ball! अब free hit — " + runWord(ball.totalRuns()) + " जुड़ गए!",
+                    "Line cross कर गए " + bw + " — " + runWord(ball.totalRuns()) + " extra मिले!"
+            );
         }
-        if (ball.extrasType() == ExtraType.BYE || ball.extrasType() == ExtraType.LEG_BYE) {
-            return "Extra " + ball.extrasRuns() + " run — " + ball.batsman()
-                    + " ने दौड़ कर चुरा लिया!";
+        if (ball.extrasType() == ExtraType.LEG_BYE) {
+            return pick(s,
+                    "Leg bye! Pad से लग कर " + runWord(ball.extrasRuns()) + " मिला!",
+                    bt + " के pad से निकल गई ball — " + runWord(ball.extrasRuns()) + " leg bye!",
+                    "Smart running! Pad पर लगी और " + runWord(ball.extrasRuns()) + " leg bye चुरा लिया!",
+                    "हल्का touch pad पर — " + runWord(ball.extrasRuns()) + " leg bye जुड़ गया!"
+            );
+        }
+        if (ball.extrasType() == ExtraType.BYE) {
+            return pick(s,
+                    "Bye! Keeper को छका कर " + runWord(ball.extrasRuns()) + " मिला!",
+                    "तेज़ दौड़ " + bt + " की — " + runWord(ball.extrasRuns()) + " bye ले लिया!",
+                    "चुपके से " + runWord(ball.extrasRuns()) + " bye चुरा लिया " + bt + " ने!",
+                    "Keeper के पीछे से ball गई — " + runWord(ball.extrasRuns()) + " bye!"
+            );
         }
         return switch (ball.runsBat()) {
-            case 6 -> "धमाकेदार six! " + ball.batsman() + " ने " + ball.bowler()
-                    + " को boundary पार भेजा!";
-            case 4 -> "क्या shot, four! " + ball.batsman() + " ने " + ball.bowler()
-                    + " पर चौका जड़ा!";
-            case 0 -> "Dot ball — " + ball.bowler() + " ने " + ball.batsman()
-                    + " को बाँध रखा!";
-            case 1 -> "Quick single — " + ball.batsman()
-                    + " ने strike rotate किया!";
-            default -> "बढ़िया running — " + ball.batsman() + " ने "
-                    + ball.runsBat() + " runs बटोर लिए!";
+            case 6 -> pick(s,
+                    "धमाकेदार six! " + bt + " ने " + bw + " को boundary पार भेजा!",
+                    "अरे वाह! " + bt + " का ज़बरदस्त छक्का " + bw + " पर!",
+                    "सीधा stand में! " + bt + " ने लगाया लाजवाब six!",
+                    "क्या power है! " + bw + " की ball हवा में सीधा six!"
+            );
+            case 4 -> pick(s,
+                    "क्या shot, चौका! " + bt + " ने " + bw + " पर four जड़ा!",
+                    "शानदार timing! " + bt + " की ball boundary पार, four!",
+                    "Gap ढूंढ लिया! " + bt + " के bat से मस्त चौका!",
+                    "ज़बरदस्त boundary! " + bw + " को नहीं छोड़ा " + bt + " ने!"
+            );
+            case 0 -> pick(s,
+                    "Dot ball — " + bw + " ने " + bt + " को बाँध रखा!",
+                    "कसा हुआ spell " + bw + " का, कोई run नहीं!",
+                    "Solid defence " + bt + " का — इस ball पर dot!",
+                    "दबाव बढ़ रहा है — " + bw + " की एक और dot ball!"
+            );
+            case 1 -> pick(s,
+                    "Quick single — " + bt + " ने strike rotate किया!",
+                    "हल्के हाथ से 1 run — " + bt + " ने scoreboard चलाया!",
+                    "Gap में push करके " + bt + " ने लिया 1 run!",
+                    "बढ़िया single " + bt + " का " + bw + " के खिलाफ!"
+            );
+            default -> pick(s,
+                    "बढ़िया running — " + bt + " ने " + runWord(ball.runsBat()) + " बटोरे!",
+                    "तेज़ दौड़ " + bt + " की — " + runWord(ball.runsBat()) + " मिल गए!",
+                    "Gap में मार कर " + runWord(ball.runsBat()) + " निकाल लिए!",
+                    "कमाल placement " + bt + " का — " + runWord(ball.runsBat()) + " off " + bw + "!"
+            );
         };
     }
 }

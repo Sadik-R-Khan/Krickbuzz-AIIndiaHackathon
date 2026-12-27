@@ -50,7 +50,7 @@ public class TtsService {
     private static final Pattern LEADING_OVER_PREFIX = Pattern.compile("^\\s*\\d+\\.\\d+\\s+");
 
     public record VocalDirection(String style, String transcriptPrefix) {}
-    public record SarvamProsody(double pace, double pitch, double temperature) {}
+    public record SarvamProsody(double pace, double pitch, double loudness, double temperature) {}
 
     private final RestClient sarvamRestClient;
     private final String sarvamApiKey;
@@ -146,8 +146,8 @@ public class TtsService {
             @Qualifier("sarvamRestClient") RestClient sarvamRestClient,
             @Value("${app.tts.sarvam-api-key:}") String sarvamApiKey,
             @Value("${app.tts.sarvam-model:bulbul:v4-flash}") String sarvamModel,
-            @Value("${app.tts.sarvam-speaker-en:shubh_enhi_ads}") String sarvamSpeakerEn,
-            @Value("${app.tts.sarvam-speaker-hinglish:shubh_enhi_ads}") String sarvamSpeakerHinglish,
+            @Value("${app.tts.sarvam-speaker-en:ashwin_en_sports_energetic}") String sarvamSpeakerEn,
+            @Value("${app.tts.sarvam-speaker-hinglish:ratan_hi_sports}") String sarvamSpeakerHinglish,
             @Qualifier("ttsRestClient") RestClient geminiTtsRestClient,
             AppProperties properties,
             MatchService matchService,
@@ -220,9 +220,10 @@ public class TtsService {
             return cachedGeminiFallback;
         }
 
-        String spokenText = "hinglish".equals(lang)
+        String rawSpokenText = "hinglish".equals(lang)
                 ? resolveDevanagariText(matchId, seq, cleanTranscript)
                 : cleanTranscript;
+        String spokenText = sanitizeForSpeech(rawSpokenText, ball.isWicket(), ball.runsBat(), lang);
 
         // 2. Tier 1 — Sarvam AI (bulbul:v4-flash)
         if (canCallSarvam) {
@@ -268,10 +269,11 @@ public class TtsService {
         body.put("speaker", speaker);
         body.put("pace", prosody.pace());
         body.put("pitch", prosody.pitch());
-        body.put("loudness", 1.15);
+        body.put("loudness", prosody.loudness());
         body.put("temperature", prosody.temperature());
         body.put("speech_sample_rate", PCM_SAMPLE_RATE);
         body.put("output_audio_codec", "wav");
+        body.put("enable_preprocessing", true);
 
         try {
             JsonNode root = sarvamRestClient.post()
@@ -448,16 +450,76 @@ public class TtsService {
     }
 
     /**
-     * Event-driven Sarvam AI Bulbul v4 prosody tuning.
+     * Normalizes commentary strictly for natural spoken TTS (DB/UI stays untouched):
+     * prevents letter-by-letter spelling ("F O U R"), removes awkward initial pauses ("J. "),
+     * cleans "run(s)", and adds punchy interjections on boundaries/wickets if flat.
+     */
+    public static String sanitizeForSpeech(String text, boolean isWicket, int runsBat) {
+        return sanitizeForSpeech(text, isWicket, runsBat, "en");
+    }
+
+    public static String sanitizeForSpeech(String text, boolean isWicket, int runsBat, String lang) {
+        if (text == null || text.isBlank()) {
+            return "";
+        }
+        String s = stripOverPrefix(text);
+
+        // Normalize ALL-CAPS cricket words so Bulbul v4 never spells them letter-by-letter
+        s = s.replaceAll("\\bRUN OUT\\b", "run out");
+        s = s.replaceAll("\\bFOUR\\b", "Four");
+        s = s.replaceAll("\\bSIX\\b", "Six");
+        s = s.replaceAll("\\bWICKET\\b", "Wicket");
+        s = s.replaceAll("\\bOUT\\b", "Out");
+        s = s.replaceAll("\\bBOWLED\\b", "bowled");
+        s = s.replaceAll("\\bCAUGHT\\b", "caught");
+        s = s.replaceAll("\\bSTUMPED\\b", "stumped");
+        s = s.replaceAll("\\bCHAUKA\\b", "Chauka");
+        s = s.replaceAll("\\bCHHAKKA\\b", "Chhakka");
+        s = s.replaceAll("\\bLBW\\b", "leg before wicket");
+
+        // Fix literal run(s)
+        s = s.replaceAll("\\b1\\s+run\\(s\\)", "1 run");
+        s = s.replaceAll("\\b(\\d+)\\s+run\\(s\\)", "$1 runs");
+
+        // Strip single-letter player initial dots so TTS doesn't insert a sentence pause
+        s = s.replaceAll("\\b([A-Z])\\.\\s+([A-Z][a-z]+)", "$2");
+        s = s.replaceAll("\\s+", " ").trim();
+
+        boolean isHinglish = "hinglish".equalsIgnoreCase(lang);
+        String lower = s.toLowerCase();
+        if (isWicket) {
+            boolean hasInterjection = lower.startsWith("oh!") || lower.startsWith("got him")
+                    || lower.startsWith("arre") || s.startsWith("ओह") || s.startsWith("अरे");
+            if (!hasInterjection) {
+                s = (isHinglish ? "ओह! आउट हो गए! " : "Oh! Got him! ") + s;
+            }
+        } else if (runsBat == 6) {
+            boolean hasInterjection = lower.startsWith("boom") || lower.startsWith("massive")
+                    || lower.startsWith("what a") || s.startsWith("अरे वाह") || s.startsWith("धमाकेदार");
+            if (!hasInterjection) {
+                s = (isHinglish ? "अरे वाह! " : "Boom! ") + s;
+            }
+        } else if (runsBat == 4) {
+            boolean hasInterjection = lower.startsWith("cracking") || lower.startsWith("what a")
+                    || lower.startsWith("crisp") || s.startsWith("क्या शॉट") || s.startsWith("क्या shot");
+            if (!hasInterjection) {
+                s = (isHinglish ? "क्या शॉट है! " : "Cracking shot! ") + s;
+            }
+        }
+        return s.trim();
+    }
+
+    /**
+     * Event-driven Sarvam AI Bulbul v4 energetic sports prosody tuning.
      */
     public static SarvamProsody selectSarvamProsody(BallDto ball) {
         if (ball.isWicket() || ball.runsBat() == 6) {
-            return new SarvamProsody(1.18, 0.14, 0.85);
+            return new SarvamProsody(1.22, 0.18, 1.45, 0.95);
         }
         if (ball.runsBat() == 4) {
-            return new SarvamProsody(1.12, 0.08, 0.72);
+            return new SarvamProsody(1.16, 0.12, 1.45, 0.85);
         }
-        return new SarvamProsody(1.05, 0.0, 0.55);
+        return new SarvamProsody(1.08, 0.02, 1.2, 0.65);
     }
 
     /**
