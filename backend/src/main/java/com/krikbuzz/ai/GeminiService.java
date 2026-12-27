@@ -35,6 +35,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
 
 @Service
 public class GeminiService {
@@ -159,7 +160,7 @@ public class GeminiService {
                 String prompt = """
                         You are Krikbuzz Live's match stats assistant.
                         Answer the question using ONLY the JSON match stats snapshot below.
-                        Do NOT use outside knowledge. Do NOT guess weather, crowd, career stats, or anything missing from the JSON.
+                        Do NOT use outside knowledge. Do NOT guess weather, future winners, external trivia, crowd, career stats, or anything missing from the JSON.
                         If the user asks about a player who is NOT present in the JSON snapshot, explicitly state that the player is not in the current match data — NEVER substitute team score or stats.
                         If the JSON does not contain the answer, respond: "I do not have that information in the current match data."
 
@@ -169,12 +170,20 @@ public class GeminiService {
                         QUESTION: %s
                         """.formatted(snapshotJson, question.trim());
 
-                Optional<String> generated = callGemini(prompt, 0.0);
-                if (generated.isPresent() && !generated.get().isBlank()) {
-                    return new AskResponse(generated.get().trim());
+                Optional<String> generated = callWithGemmaFallback(
+                        "ask",
+                        prompt,
+                        300,
+                        raw -> {
+                            String cleaned = stripCodeFences(raw);
+                            return cleaned.isBlank() ? Optional.empty() : Optional.of(cleaned);
+                        }
+                );
+                if (generated.isPresent()) {
+                    return new AskResponse(generated.get());
                 }
             } catch (Exception ex) {
-                log.warn("Failed to serialize snapshot or call Gemini for /ask: {}", ex.getMessage());
+                log.warn("Failed to serialize snapshot or call AI for /ask: {}", ex.getMessage());
             }
         }
 
@@ -251,12 +260,17 @@ public class GeminiService {
                         %s
                         """.formatted(languageInstruction, snapshotJson);
 
-                Optional<String> raw = callGemini(prompt, 0.0, 512);
-                if (raw.isPresent()) {
-                    List<String> parsed = parseSummaryBullets(raw.get());
-                    if (parsed.size() == 3) {
-                        return parsed;
-                    }
+                Optional<List<String>> parsed = callWithGemmaFallback(
+                        "summary(" + lang + ")",
+                        prompt,
+                        512,
+                        raw -> {
+                            List<String> list = parseSummaryBullets(raw);
+                            return list.size() == 3 ? Optional.of(list) : Optional.empty();
+                        }
+                );
+                if (parsed.isPresent()) {
+                    return parsed.get();
                 }
             } catch (Exception ex) {
                 log.warn("Failed to generate Gemini innings summary ({}), falling back cleanly: {}", lang, ex.getMessage());
@@ -267,11 +281,26 @@ public class GeminiService {
                 : AskGrounding.buildHighlightsFromSnapshot(snapshot);
     }
 
+    static String stripCodeFences(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        String cleaned = raw.trim();
+        if (cleaned.startsWith("```")) {
+            cleaned = cleaned.replaceAll("^```(?:json|text)?\\s*", "")
+                    .replaceAll("\\s*```$", "")
+                    .trim();
+        }
+        return cleaned;
+    }
+
     private List<String> parseSummaryBullets(String raw) {
         try {
-            String cleaned = raw.trim();
-            if (cleaned.startsWith("```")) {
-                cleaned = cleaned.replaceAll("^```(?:json)?\\s*", "").replaceAll("\\s*```$", "").trim();
+            String cleaned = stripCodeFences(raw);
+            int firstBracket = cleaned.indexOf('[');
+            int lastBracket = cleaned.lastIndexOf(']');
+            if (firstBracket >= 0 && lastBracket > firstBracket) {
+                cleaned = cleaned.substring(firstBracket, lastBracket + 1);
             }
             JsonNode node = objectMapper.readTree(cleaned);
             if (!node.isArray() || node.size() != 3) {
@@ -302,17 +331,25 @@ public class GeminiService {
                 Message: "%s"
                 """.formatted(content.replace("\"", "'"));
 
-        Optional<String> response = callGemini(prompt, 0.0);
-        if (response.isEmpty()) {
-            return ModerationResult.allow();
+        return callWithGemmaFallback("moderation", prompt, 180, GeminiService::parseModerationResult)
+                .orElseGet(ModerationResult::allow);
+    }
+
+    static Optional<ModerationResult> parseModerationResult(String raw) {
+        String text = stripCodeFences(raw).replaceAll("^\"|\"$", "").trim();
+        if (text.isEmpty()) {
+            return Optional.empty();
         }
-        String text = response.get().trim();
-        if (text.toUpperCase(Locale.ROOT).startsWith("REJECT")) {
+        String upper = text.toUpperCase(Locale.ROOT);
+        if (upper.startsWith("REJECT")) {
             int colon = text.indexOf(':');
             String reason = colon >= 0 ? text.substring(colon + 1).trim() : "Violates community guidelines";
-            return ModerationResult.reject(reason.isEmpty() ? "Violates community guidelines" : reason);
+            return Optional.of(ModerationResult.reject(reason.isEmpty() ? "Violates community guidelines" : reason));
         }
-        return ModerationResult.allow();
+        if (upper.startsWith("ALLOW")) {
+            return Optional.of(ModerationResult.allow());
+        }
+        return Optional.empty();
     }
 
     /**
@@ -337,8 +374,46 @@ public class GeminiService {
                 .orElse(romanHinglish);
     }
 
-    private Optional<String> callGemini(String prompt, double temperature) {
-        return callModel(properties.gemini().model(), mainModelCooldownUntilMs, prompt, temperature, 180, false);
+    private <T> Optional<T> callWithGemmaFallback(
+            String purpose,
+            String prompt,
+            int primaryMaxOutputTokens,
+            Function<String, Optional<T>> parser
+    ) {
+        String primaryModel = properties.gemini().model();
+        long startMs = System.currentTimeMillis();
+        Optional<String> primaryRaw = callModel(
+                primaryModel, mainModelCooldownUntilMs, prompt, 0.0, primaryMaxOutputTokens, false);
+        if (primaryRaw.isPresent()) {
+            Optional<T> parsed = parser.apply(primaryRaw.get());
+            if (parsed.isPresent()) {
+                log.info("Served {} via primary model {} in {}ms",
+                        purpose, primaryModel, System.currentTimeMillis() - startMs);
+                return parsed;
+            }
+            log.warn("Primary model {} returned empty/unparseable {} response; falling back to {}",
+                    primaryModel, purpose, commentaryModel);
+        }
+
+        if (!commentaryModel.equals(primaryModel)) {
+            long fallbackStartMs = System.currentTimeMillis();
+            Optional<String> fallbackRaw = callModel(
+                    commentaryModel, commentaryCooldownUntilMs, prompt, 0.0, 300, true);
+            if (fallbackRaw.isPresent()) {
+                Optional<T> parsed = parser.apply(fallbackRaw.get());
+                if (parsed.isPresent()) {
+                    log.info("Served {} via Gemma 4 fallback {} in {}ms",
+                            purpose, commentaryModel, System.currentTimeMillis() - fallbackStartMs);
+                    return parsed;
+                }
+                log.warn("Gemma 4 fallback {} returned empty/unparseable {} response; using local fallback",
+                        commentaryModel, purpose);
+            }
+        }
+
+        log.info("Both {} and {} unavailable for {}; using Tier 3 local fallback",
+                primaryModel, commentaryModel, purpose);
+        return Optional.empty();
     }
 
     private Optional<String> callGemini(String prompt, double temperature, int maxOutputTokens) {
@@ -441,10 +516,7 @@ public class GeminiService {
 
     static String[] parseTripleCommentary(ObjectMapper mapper, String raw, BallDto ball) {
         try {
-            String cleaned = raw.trim();
-            if (cleaned.startsWith("```")) {
-                cleaned = cleaned.replaceAll("^```(?:json)?\\s*", "").replaceAll("\\s*```$", "").trim();
-            }
+            String cleaned = stripCodeFences(raw);
             // Defensively slice outermost JSON object in case Gemma adds brief wrapper text
             int firstBrace = cleaned.indexOf('{');
             int lastBrace = cleaned.lastIndexOf('}');
