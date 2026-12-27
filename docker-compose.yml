@@ -1,0 +1,135 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: krikbuzz-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-krikbuzz}
+      POSTGRES_USER: ${POSTGRES_USER:-krikbuzz}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-krikbuzz}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-krikbuzz} -d ${POSTGRES_DB:-krikbuzz}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: krikbuzz-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api-1:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: krikbuzz-api-1
+    restart: unless-stopped
+    environment:
+      INSTANCE_ID: api-1
+      SERVER_PORT: 8080
+      DB_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-krikbuzz}
+      DB_USERNAME: ${POSTGRES_USER:-krikbuzz}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:-krikbuzz}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      SIMULATOR_ENABLED: ${SIMULATOR_ENABLED:-true}
+      SIMULATOR_INTERVAL_MS: ${SIMULATOR_INTERVAL_MS:-4500}
+      JWT_SECRET: ${JWT_SECRET:-krikbuzz-live-dev-secret-key-change-me-in-production-32bytes!}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000,http://localhost:5173}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
+      GEMINI_COMMENTARY_MODEL: ${GEMINI_COMMENTARY_MODEL:-gemma-4-26b-a4b-it}
+      GEMINI_TTS_MODEL: ${GEMINI_TTS_MODEL:-gemini-3.8-flash-tts}
+      GEMINI_TTS_VOICE_EN: ${GEMINI_TTS_VOICE_EN:-Fenrir}
+      GEMINI_TTS_VOICE_HINGLISH: ${GEMINI_TTS_VOICE_HINGLISH:-Fenrir}
+      SARVAM_API_KEY: ${SARVAM_API_KEY:-}
+      SARVAM_TTS_MODEL: ${SARVAM_TTS_MODEL:-bulbul:v4-flash}
+      SARVAM_TTS_SPEAKER_EN: ${SARVAM_TTS_SPEAKER_EN:-ashwin_en_sports_energetic}
+      SARVAM_TTS_SPEAKER_HINGLISH: ${SARVAM_TTS_SPEAKER_HINGLISH:-ratan_hi_sports}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8080/api/health || exit 1"]
+      interval: 10s
+      timeout: 3s
+      start_period: 25s
+      retries: 6
+
+  api-2:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: krikbuzz-api-2
+    restart: unless-stopped
+    environment:
+      INSTANCE_ID: api-2
+      SERVER_PORT: 8080
+      DB_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-krikbuzz}
+      DB_USERNAME: ${POSTGRES_USER:-krikbuzz}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:-krikbuzz}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      SIMULATOR_ENABLED: ${SIMULATOR_ENABLED:-true}
+      SIMULATOR_INTERVAL_MS: ${SIMULATOR_INTERVAL_MS:-4500}
+      JWT_SECRET: ${JWT_SECRET:-krikbuzz-live-dev-secret-key-change-me-in-production-32bytes!}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000,http://localhost:5173}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
+      GEMINI_COMMENTARY_MODEL: ${GEMINI_COMMENTARY_MODEL:-gemma-4-26b-a4b-it}
+      GEMINI_TTS_MODEL: ${GEMINI_TTS_MODEL:-gemini-3.8-flash-tts}
+      GEMINI_TTS_VOICE_EN: ${GEMINI_TTS_VOICE_EN:-Fenrir}
+      GEMINI_TTS_VOICE_HINGLISH: ${GEMINI_TTS_VOICE_HINGLISH:-Fenrir}
+      SARVAM_API_KEY: ${SARVAM_API_KEY:-}
+      SARVAM_TTS_MODEL: ${SARVAM_TTS_MODEL:-bulbul:v4-flash}
+      SARVAM_TTS_SPEAKER_EN: ${SARVAM_TTS_SPEAKER_EN:-ashwin_en_sports_energetic}
+      SARVAM_TTS_SPEAKER_HINGLISH: ${SARVAM_TTS_SPEAKER_HINGLISH:-ratan_hi_sports}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8080/api/health || exit 1"]
+      interval: 10s
+      timeout: 3s
+      start_period: 25s
+      retries: 6
+
+  web:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    container_name: krikbuzz-web
+    restart: unless-stopped
+    ports:
+      - "${APP_PORT:-3000}:80"
+    depends_on:
+      api-1:
+        condition: service_healthy
+      api-2:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/ || exit 1"]
+      interval: 10s
+      timeout: 3s
+      start_period: 10s
+      retries: 5
+
+volumes:
+  postgres_data:
+  redis_data:
