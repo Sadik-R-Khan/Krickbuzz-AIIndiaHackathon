@@ -37,6 +37,7 @@ services:
     environment:
       INSTANCE_ID: api-1
       SERVER_PORT: 8080
+      JAVA_TOOL_OPTIONS: "-Xms256m -Xmx512m"
       DB_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-krikbuzz}
       DB_USERNAME: ${POSTGRES_USER:-krikbuzz}
       DB_PASSWORD: ${POSTGRES_PASSWORD:-krikbuzz}
@@ -78,6 +79,7 @@ services:
     environment:
       INSTANCE_ID: api-2
       SERVER_PORT: 8080
+      JAVA_TOOL_OPTIONS: "-Xms256m -Xmx512m"
       DB_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-krikbuzz}
       DB_USERNAME: ${POSTGRES_USER:-krikbuzz}
       DB_PASSWORD: ${POSTGRES_PASSWORD:-krikbuzz}
@@ -117,7 +119,7 @@ services:
     container_name: krikbuzz-web
     restart: unless-stopped
     ports:
-      - "${APP_PORT:-3000}:80"
+      - "${BIND_HOST:-127.0.0.1}:${APP_PORT:-3000}:80"
     depends_on:
       api-1:
         condition: service_healthy
