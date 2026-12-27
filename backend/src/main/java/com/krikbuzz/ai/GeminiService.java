@@ -2,6 +2,7 @@ package com.krikbuzz.ai;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.krikbuzz.ai.dto.AskHistoryTurn;
 import com.krikbuzz.ai.dto.AskResponse;
 import com.krikbuzz.ai.dto.ModerationResult;
 import com.krikbuzz.config.AppProperties;
@@ -152,23 +153,36 @@ public class GeminiService {
     }
 
     public AskResponse askQuestion(String matchId, String question) {
+        return askQuestion(matchId, question, List.of());
+    }
+
+    public AskResponse askQuestion(String matchId, String question, List<AskHistoryTurn> rawHistory) {
         ScorecardEngine.MatchStatsSnapshot snapshot = matchService.getStatsSnapshot(matchId);
+        List<AskHistoryTurn> history = sanitizeHistory(rawHistory);
 
         if (properties.gemini().hasApiKey()) {
             try {
                 String snapshotJson = objectMapper.writeValueAsString(snapshot);
+                String historyBlock = formatHistoryBlock(history);
                 String prompt = """
                         You are Krikbuzz Live's match stats assistant.
-                        Answer the question using ONLY the JSON match stats snapshot below.
-                        Do NOT use outside knowledge. Do NOT guess weather, future winners, external trivia, crowd, career stats, or anything missing from the JSON.
-                        If the user asks about a player who is NOT present in the JSON snapshot, explicitly state that the player is not in the current match data — NEVER substitute team score or stats.
-                        If the JSON does not contain the answer, respond: "I do not have that information in the current match data."
+                        Answer the question using ONLY the JSON match stats snapshot and recent conversation history below.
+                        Do NOT use outside knowledge. Do NOT guess weather, future winners, external trivia, crowd, career stats, subjective opinions, or anything missing from the JSON.
+                        CONVERSATION RULES:
+                        - Resolve pronouns and follow-ups (e.g. "is it good?", "what about his economy?", "how many fours did he hit?") using the immediately preceding conversation turn plus current live stats from the JSON snapshot (for example, evaluate a batter's strike rate against T20 scoring rate and the team's current run rate using ONLY real numbers from the snapshot).
+                        - NEVER reply with "Hello! The current score is..." or a greeting unless the user's message is genuinely an opening greeting (hi, hello, hey) with NO follow-up question.
+                        - If the user sends a genuine standalone greeting ("hi", "hello", "hey") or asks what you can do, reply warmly in 1 short sentence mentioning the current score and inviting them to ask about live match stats (batters, bowlers, run rate, or overs).
+                        - If the user asks about a player who is NOT present in the JSON snapshot, explicitly state that the player is not in the current match data — NEVER substitute team score or stats.
+                        - For subjective or external questions (e.g. "who is the strongest player", "what is the weather tomorrow", "who will win") or anything missing from the JSON, respond exactly: "I do not have that information in the current match data."
 
                         MATCH_STATS_SNAPSHOT_JSON:
                         %s
 
+                        RECENT_CONVERSATION_HISTORY:
+                        %s
+
                         QUESTION: %s
-                        """.formatted(snapshotJson, question.trim());
+                        """.formatted(snapshotJson, historyBlock, question.trim());
 
                 Optional<String> generated = callWithGemmaFallback(
                         "ask",
@@ -187,7 +201,45 @@ public class GeminiService {
             }
         }
 
-        return new AskResponse(AskGrounding.answerFromSnapshot(snapshot, question));
+        return new AskResponse(AskGrounding.answerFromSnapshot(snapshot, question, history));
+    }
+
+    static List<AskHistoryTurn> sanitizeHistory(List<AskHistoryTurn> rawHistory) {
+        if (rawHistory == null || rawHistory.isEmpty()) {
+            return List.of();
+        }
+        List<AskHistoryTurn> cleaned = new ArrayList<>();
+        for (AskHistoryTurn turn : rawHistory) {
+            if (turn == null || turn.text() == null) {
+                continue;
+            }
+            String text = turn.text().replaceAll("\\s+", " ").trim();
+            if (text.isEmpty()) {
+                continue;
+            }
+            if (text.length() > 280) {
+                text = text.substring(0, 280);
+            }
+            String role = "assistant".equalsIgnoreCase(turn.role() == null ? "" : turn.role().trim())
+                    ? "assistant"
+                    : "user";
+            cleaned.add(new AskHistoryTurn(role, text));
+        }
+        if (cleaned.size() > 6) {
+            return List.copyOf(cleaned.subList(cleaned.size() - 6, cleaned.size()));
+        }
+        return List.copyOf(cleaned);
+    }
+
+    private static String formatHistoryBlock(List<AskHistoryTurn> history) {
+        if (history.isEmpty()) {
+            return "(none)";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (AskHistoryTurn turn : history) {
+            sb.append(turn.role().toUpperCase(Locale.ROOT)).append(": ").append(turn.text()).append('\n');
+        }
+        return sb.toString().trim();
     }
 
     /**

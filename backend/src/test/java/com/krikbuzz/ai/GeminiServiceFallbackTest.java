@@ -222,6 +222,56 @@ class GeminiServiceFallbackTest {
         }
     }
 
+    @Test
+    void sanitizesAskHistoryAndPassesFollowUpContextToBothModels() throws Exception {
+        String longText = "x".repeat(400);
+        List<com.krikbuzz.ai.dto.AskHistoryTurn> raw = new java.util.ArrayList<>();
+        raw.add(null);
+        raw.add(new com.krikbuzz.ai.dto.AskHistoryTurn("user", "   "));
+        for (int i = 0; i < 8; i++) {
+            raw.add(new com.krikbuzz.ai.dto.AskHistoryTurn(i % 2 == 0 ? "USER" : "assistant", "turn-" + i + " " + longText));
+        }
+
+        List<com.krikbuzz.ai.dto.AskHistoryTurn> sanitized = GeminiService.sanitizeHistory(raw);
+        assertThat(sanitized).hasSize(6);
+        assertThat(sanitized.get(0).text()).startsWith("turn-2").hasSize(280);
+        assertThat(sanitized.get(5).text()).startsWith("turn-7").hasSize(280);
+        assertThat(sanitized.get(0).role()).isEqualTo("user");
+        assertThat(sanitized.get(1).role()).isEqualTo("assistant");
+
+        StringBuilder capturedPrompt = new StringBuilder();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1beta/models/", ex -> {
+            capturedPrompt.setLength(0);
+            capturedPrompt.append(new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            if (ex.getRequestURI().getPath().contains(PRIMARY_MODEL)) {
+                ex.sendResponseHeaders(429, -1);
+                ex.close();
+                return;
+            }
+            writeJson(ex, """
+                    {"candidates":[{"content":{"parts":[{"text":"Yes, R. Sharma's strike rate of 500.0 is well above team scoring pace."}]}}]}
+                    """);
+        });
+        server.start();
+        try {
+            GeminiService service = buildService(server, "fake-key");
+            List<com.krikbuzz.ai.dto.AskHistoryTurn> history = List.of(
+                    new com.krikbuzz.ai.dto.AskHistoryTurn("user", "How is R. Sharma performing?"),
+                    new com.krikbuzz.ai.dto.AskHistoryTurn("assistant", "R. Sharma has 10 runs off 2 balls (SR 500.0).")
+            );
+            AskResponse res = service.askQuestion("demo", "is it good?", history);
+            assertThat(res.answer()).contains("R. Sharma").contains("500.0");
+            assertThat(capturedPrompt.toString())
+                    .contains("RECENT_CONVERSATION_HISTORY:")
+                    .contains("USER: How is R. Sharma performing?")
+                    .contains("ASSISTANT: R. Sharma has 10 runs off 2 balls (SR 500.0).")
+                    .contains("NEVER reply with \\\"Hello!");
+        } finally {
+            server.stop(0);
+        }
+    }
+
     private static void writeJson(com.sun.net.httpserver.HttpExchange ex, String json) throws java.io.IOException {
         byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
         ex.getResponseHeaders().add("Content-Type", "application/json");

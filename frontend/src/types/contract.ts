@@ -10,6 +10,17 @@ export type PredictionBucket = '0-5' | '6-10' | '11+';
 
 export type PredictionStatus = 'PENDING' | 'SETTLED';
 
+export type CommentaryLang = 'en' | 'hinglish';
+
+export type ReactionEmoji = 'fire' | 'shock' | 'clap' | 'bat';
+
+export interface ReactionEvent {
+  id: string;
+  matchId: string;
+  emoji: ReactionEmoji;
+  ts: number;
+}
+
 export interface User {
   id: string;
   email: string;
@@ -154,6 +165,7 @@ export interface Ball {
   dismissedPlayer: string | null;
   fielder: string | null;
   commentary: string | null;
+  commentaryHinglish?: string | null;
   createdAt: string;
 }
 
@@ -191,6 +203,14 @@ export interface LeaderboardEntry {
   correctCount: number;
 }
 
+export interface LeaderboardHistoryItem {
+  id: number;
+  matchNumber: number;
+  matchSummary: string;
+  completedAt: string;
+  entries: LeaderboardEntry[];
+}
+
 export interface ChatMessage {
   id: string;
   matchId: string;
@@ -198,6 +218,15 @@ export interface ChatMessage {
   name: string;
   text: string;
   createdAt: string;
+}
+
+export interface ChatHistoryItem {
+  id: number;
+  matchNumber: number;
+  matchSummary: string;
+  completedAt: string;
+  messageCount: number;
+  messages: ChatMessage[];
 }
 
 export interface PageResponse<T> {
@@ -208,8 +237,22 @@ export interface PageResponse<T> {
   totalPages: number;
 }
 
+export interface AskHistoryTurn {
+  role: 'user' | 'assistant';
+  text: string;
+}
+
 export interface AskResponse {
   answer: string;
+}
+
+export interface MatchSummaryResponse {
+  matchId: string;
+  gameNumber: number;
+  innings: number;
+  completedOvers: number;
+  generatedAtSeq: number;
+  bullets: string[];
 }
 
 // Raw WebSocket message types (lowercase `type` at top level per CONTRACT.md)
@@ -230,6 +273,7 @@ export interface WsBallMessage {
   nonStriker: string;
   bowler: string;
   commentary: string | null;
+  commentaryHinglish?: string | null;
   scorecard: CompactScorecard;
 }
 
@@ -238,6 +282,7 @@ export interface WsCommentaryMessage {
   matchId: string;
   seq: number;
   commentary: string;
+  commentaryHinglish?: string | null;
 }
 
 export interface WsChatMessage {
@@ -252,8 +297,23 @@ export interface WsLeaderboardMessage {
   leaderboard: LeaderboardEntry[];
 }
 
+export interface WsReactionMessage {
+  type: 'reaction';
+  matchId: string;
+  emoji: ReactionEmoji;
+  id: string;
+  ts: number;
+}
+
+export interface WsChatResetMessage {
+  type: 'chat_reset';
+  matchId: string;
+}
+
 export type WsIncomingMessage =
   | WsBallMessage
   | WsCommentaryMessage
   | WsChatMessage
-  | WsLeaderboardMessage;
+  | WsChatResetMessage
+  | WsLeaderboardMessage
+  | WsReactionMessage;

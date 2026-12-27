@@ -1,5 +1,6 @@
 server:
   port: ${SERVER_PORT:8080}
+  forward-headers-strategy: framework
 
 spring:
   application:
@@ -43,6 +44,7 @@ krikbuzz:
     enabled: ${SIMULATOR_ENABLED:true}
 
 app:
+  instance-id: ${INSTANCE_ID:local}
   simulator:
     enabled: ${SIMULATOR_ENABLED:true}
     interval-ms: ${SIMULATOR_INTERVAL_MS:3000}
@@ -87,8 +89,8 @@ app:
   tts:
     sarvam-api-key: ${SARVAM_API_KEY:}
     sarvam-model: ${SARVAM_TTS_MODEL:bulbul:v4-flash}
-    sarvam-speaker-en: ${SARVAM_TTS_SPEAKER_EN:shubh_enhi_ads}
-    sarvam-speaker-hinglish: ${SARVAM_TTS_SPEAKER_HINGLISH:shubh_enhi_ads}
+    sarvam-speaker-en: ${SARVAM_TTS_SPEAKER_EN:ashwin_en_sports_energetic}
+    sarvam-speaker-hinglish: ${SARVAM_TTS_SPEAKER_HINGLISH:ratan_hi_sports}
     gemini-model: ${GEMINI_TTS_MODEL:gemini-3.8-flash-tts}
     gemini-voice: ${GEMINI_TTS_VOICE:Fenrir}
     gemini-voice-en: ${GEMINI_TTS_VOICE_EN:${GEMINI_TTS_VOICE:Fenrir}}

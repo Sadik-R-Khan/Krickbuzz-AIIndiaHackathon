@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { AlertCircle, Mic, MicOff, Send, Sparkles } from 'lucide-react';
 import { api } from '../api/client';
+import type { AskHistoryTurn } from '../types/contract';
 import { isOutOfScopeAnswer } from '../utils/cricket';
 
 interface QaItem {
@@ -73,13 +74,21 @@ export function AskAiView({ matchId, desktopPanel = false }: AskAiViewProps) {
     const trimmed = rawQ.trim();
     if (!trimmed || asking) return;
 
+    const history: AskHistoryTurn[] = items
+      .filter((i): i is QaItem & { answer: string } => i.answer !== null && i.answer.trim().length > 0)
+      .slice(-3)
+      .flatMap((i): AskHistoryTurn[] => [
+        { role: 'user', text: i.question.slice(0, 280) },
+        { role: 'assistant', text: i.answer.slice(0, 280) },
+      ]);
+
     const itemId = `qa-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     setQuestion('');
     setAsking(true);
     setItems((prev) => [...prev, { id: itemId, question: trimmed, answer: null, outOfScope: false }]);
 
     try {
-      const res = await api.ask(matchId, trimmed);
+      const res = await api.ask(matchId, trimmed, history);
       const outOfScope = isOutOfScopeAnswer(res.answer);
       setItems((prev) =>
         prev.map((item) =>

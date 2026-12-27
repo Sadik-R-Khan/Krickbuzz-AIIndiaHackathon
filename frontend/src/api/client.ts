@@ -1,15 +1,22 @@
 import type {
   ApiError,
+  AskHistoryTurn,
   AskResponse,
   AuthResponse,
   Ball,
   BallsResponse,
+  ChatHistoryItem,
   ChatMessage,
+  CommentaryLang,
   LeaderboardEntry,
+  LeaderboardHistoryItem,
   MatchDetail,
   MatchSummary,
+  MatchSummaryResponse,
   PageResponse,
   Prediction,
+  ReactionEmoji,
+  ReactionEvent,
   SubmitPredictionRequest,
   User,
 } from '../types/contract';
@@ -134,6 +141,20 @@ export const api = {
 
   getMatch: (matchId: string) => request<MatchDetail>(`/api/matches/${encodeURIComponent(matchId)}`),
 
+  getMatchSummary: (matchId: string, lang: CommentaryLang = 'en') =>
+    request<MatchSummaryResponse>(
+      `/api/matches/${encodeURIComponent(matchId)}/summary?lang=${encodeURIComponent(lang)}`,
+    ),
+
+  getBallAudioUrl: (matchId: string, seq: number, lang: CommentaryLang = 'en') =>
+    `/api/matches/${encodeURIComponent(matchId)}/balls/${seq}/audio?lang=${encodeURIComponent(lang)}`,
+
+  sendReaction: (matchId: string, emoji: ReactionEmoji) =>
+    request<ReactionEvent>(`/api/matches/${encodeURIComponent(matchId)}/reactions`, {
+      method: 'POST',
+      body: JSON.stringify({ emoji }),
+    }),
+
   getBalls: (matchId: string, since = 0) =>
     request<BallsResponse>(`/api/matches/${encodeURIComponent(matchId)}/balls?since=${since}`),
 
@@ -156,11 +177,19 @@ export const api = {
   getLeaderboard: (matchId: string) =>
     request<LeaderboardEntry[]>(`/api/matches/${encodeURIComponent(matchId)}/leaderboard`),
 
+  getLeaderboardHistory: (matchId: string) =>
+    request<LeaderboardHistoryItem[]>(
+      `/api/matches/${encodeURIComponent(matchId)}/leaderboard/history`,
+    ),
+
   // Chat
   getChat: (matchId: string, page = 0, size = 50) =>
     request<PageResponse<ChatMessage>>(
       `/api/matches/${encodeURIComponent(matchId)}/chat?page=${page}&size=${size}`,
     ),
+
+  getChatHistory: (matchId: string) =>
+    request<ChatHistoryItem[]>(`/api/matches/${encodeURIComponent(matchId)}/chat/history`),
 
   sendChat: (matchId: string, text: string) =>
     request<ChatMessage>(`/api/matches/${encodeURIComponent(matchId)}/chat`, {
@@ -169,9 +198,9 @@ export const api = {
     }),
 
   // Ask the Match
-  ask: (matchId: string, question: string) =>
+  ask: (matchId: string, question: string, history: AskHistoryTurn[] = []) =>
     request<AskResponse>(`/api/matches/${encodeURIComponent(matchId)}/ask`, {
       method: 'POST',
-      body: JSON.stringify({ question }),
+      body: JSON.stringify(history.length > 0 ? { question, history } : { question }),
     }),
 };
