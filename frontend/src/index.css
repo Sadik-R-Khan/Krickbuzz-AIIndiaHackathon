@@ -3,13 +3,55 @@
 @tailwind utilities;
 
 @layer base {
+  /* Default Dark Mode tokens (byte-for-byte identical to original Stadium Night palette) */
+  :root {
+    color-scheme: dark;
+    --kb-canvas: 5 8 17;
+    --kb-on-surface: 250 250 250;
+    --kb-on-surface-variant: 161 161 170;
+    --kb-primary: 16 185 129;
+    --kb-on-primary: 5 8 17;
+    --kb-on-primary-container: 110 231 183;
+    --kb-four-cyan: 6 182 212;
+    --kb-four-cyan-light: 103 232 249;
+    --kb-six-violet: 139 92 246;
+    --kb-six-violet-light: 196 181 253;
+    --kb-wicket-crimson: 244 63 94;
+    --kb-wicket-crimson-light: 253 164 175;
+    --kb-extra-amber: 245 158 11;
+    --kb-extra-amber-light: 253 230 138;
+  }
+
+  /* Daylight Stadium frosted-glass Light Mode tokens (WCAG AA contrast) */
+  :root[data-theme='light'] {
+    color-scheme: light;
+    --kb-canvas: 241 245 249;
+    --kb-on-surface: 15 23 42;
+    --kb-on-surface-variant: 71 85 105;
+    --kb-primary: 5 150 105;
+    --kb-on-primary: 255 255 255;
+    --kb-on-primary-container: 4 120 87;
+    --kb-four-cyan: 2 132 199;
+    --kb-four-cyan-light: 3 105 161;
+    --kb-six-violet: 109 40 217;
+    --kb-six-violet-light: 91 33 182;
+    --kb-wicket-crimson: 220 38 38;
+    --kb-wicket-crimson-light: 185 28 28;
+    --kb-extra-amber: 217 119 6;
+    --kb-extra-amber-light: 180 83 9;
+  }
+
   html,
   body {
-    color-scheme: dark;
-    background-color: #050811;
-    color: #fafafa;
+    background-color: rgb(var(--kb-canvas));
+    color: rgb(var(--kb-on-surface));
     font-family: 'Inter', sans-serif;
     min-height: 100%;
+  }
+
+  :root[data-theme='light'] body {
+    background: linear-gradient(180deg, #f1f5f9 0%, #e2e8f0 100%);
+    background-attachment: fixed;
   }
 
   * {
@@ -47,7 +89,7 @@
   );
 }
 
-/* Liquid Glass Surfaces (matched verbatim from Stitch project) */
+/* Liquid Glass Surfaces */
 .liquid-glass-hero {
   position: relative;
   background: rgba(15, 23, 42, 0.55);
@@ -268,4 +310,303 @@
 .no-scrollbar {
   -ms-overflow-style: none;
   scrollbar-width: none;
+}
+
+/* Reactive Stadium Orb Surges */
+.stadium-orb-cyan,
+.stadium-orb-crimson,
+.stadium-orb-emerald {
+  transition: transform 600ms cubic-bezier(0.2, 0, 0, 1), opacity 600ms ease, filter 600ms ease;
+}
+
+@keyframes orb-surge-six {
+  0% { transform: translate(-50%, 0) scale(1); opacity: 1; filter: hue-rotate(0deg) saturate(1); }
+  25% { transform: translate(-50%, -12px) scale(1.38); opacity: 1; filter: hue-rotate(95deg) saturate(1.8); }
+  100% { transform: translate(-50%, 0) scale(1); opacity: 1; filter: hue-rotate(0deg) saturate(1); }
+}
+
+@keyframes orb-surge-wicket {
+  0% { transform: scale(1); opacity: 1; }
+  20% { transform: scale(1.48); opacity: 1; filter: brightness(1.7) saturate(1.8); }
+  100% { transform: scale(1); opacity: 1; filter: brightness(1) saturate(1); }
+}
+
+@keyframes orb-surge-milestone {
+  0% { transform: translate(-50%, 0) scale(1); }
+  28% { transform: translate(-50%, -8px) scale(1.32); filter: hue-rotate(-55deg) brightness(1.45); }
+  100% { transform: translate(-50%, 0) scale(1); filter: none; }
+}
+
+.orb-surge-six {
+  animation: orb-surge-six 2.2s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.orb-surge-wicket {
+  animation: orb-surge-wicket 2.5s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.orb-surge-milestone {
+  animation: orb-surge-milestone 2.4s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* Broadcast Moment Callout */
+@keyframes callout-pop {
+  0% { opacity: 0; transform: translate(-50%, -14px) scale(0.92); }
+  14% { opacity: 1; transform: translate(-50%, 0) scale(1.02); }
+  22% { opacity: 1; transform: translate(-50%, 0) scale(1); }
+  85% { opacity: 1; transform: translate(-50%, 0) scale(1); }
+  100% { opacity: 0; transform: translate(-50%, -10px) scale(0.96); }
+}
+
+.animate-callout-pop {
+  animation: callout-pop 2.4s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* GPU-accelerated Floating Crowd Reaction Particles */
+@keyframes reaction-float {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.65);
+  }
+  12% {
+    opacity: 1;
+    transform: translate3d(var(--rx-drift, 6px), -18px, 0) scale(1.12);
+  }
+  70% {
+    opacity: 0.92;
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(calc(var(--rx-drift, 6px) * -1.4), -135px, 0) scale(0.85);
+  }
+}
+
+.animate-reaction-float {
+  animation: reaction-float 2.1s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  will-change: transform, opacity;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .orb-surge-six,
+  .orb-surge-wicket,
+  .orb-surge-milestone,
+  .animate-callout-pop,
+  .animate-reaction-float,
+  .animate-ball-in,
+  .animate-shimmer {
+    animation: none !important;
+  }
+}
+
+/* =====================================================================
+ * Daylight Stadium Light Mode overrides (strictly scoped to data-theme="light")
+ * Dark Mode styling above remains 100% unchanged.
+ * ===================================================================== */
+:root[data-theme='light'] .stadium-orb-cyan {
+  background: radial-gradient(
+    ellipse at 18% 0%,
+    rgba(2, 132, 199, 0.14) 0%,
+    rgba(241, 245, 249, 0) 60%
+  );
+}
+
+:root[data-theme='light'] .stadium-orb-crimson {
+  background: radial-gradient(
+    ellipse at 88% 8%,
+    rgba(220, 38, 38, 0.08) 0%,
+    rgba(241, 245, 249, 0) 54%
+  );
+}
+
+:root[data-theme='light'] .stadium-orb-emerald {
+  background: radial-gradient(
+    ellipse at 32% 48%,
+    rgba(16, 185, 129, 0.12) 0%,
+    rgba(2, 132, 199, 0.07) 44%,
+    rgba(241, 245, 249, 0) 74%
+  );
+}
+
+:root[data-theme='light'] .liquid-glass-hero,
+:root[data-theme='light'] .liquid-glass-card,
+:root[data-theme='light'] .liquid-glass-bar {
+  background: rgba(255, 255, 255, 0.82);
+  backdrop-filter: blur(16px) saturate(140%);
+  -webkit-backdrop-filter: blur(16px) saturate(140%);
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 8px 30px rgba(15, 23, 42, 0.06);
+}
+
+:root[data-theme='light'] .liquid-glass-tray {
+  background: rgba(241, 245, 249, 0.82);
+  border-top: 1px solid rgba(15, 23, 42, 0.08);
+}
+
+:root[data-theme='light'] .liquid-glass-highlight {
+  background: linear-gradient(
+    155deg,
+    rgba(16, 185, 129, 0.11) 0%,
+    rgba(255, 255, 255, 0.88) 55%,
+    rgba(2, 132, 199, 0.07) 100%
+  );
+  backdrop-filter: blur(16px) saturate(145%);
+  -webkit-backdrop-filter: blur(16px) saturate(145%);
+  border: 1px solid rgba(5, 150, 105, 0.24);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 8px 24px rgba(15, 23, 42, 0.06);
+}
+
+:root[data-theme='light'] .liquid-glass-wicket {
+  background: linear-gradient(
+    155deg,
+    rgba(220, 38, 38, 0.1) 0%,
+    rgba(255, 255, 255, 0.92) 100%
+  );
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid rgba(220, 38, 38, 0.28);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85), 0 8px 24px rgba(220, 38, 38, 0.08);
+}
+
+:root[data-theme='light'] .liquid-glass-header {
+  background: rgba(255, 255, 255, 0.84);
+  backdrop-filter: blur(18px) saturate(150%);
+  -webkit-backdrop-filter: blur(18px) saturate(150%);
+  border-bottom: 1px solid rgba(15, 23, 42, 0.1);
+  box-shadow: 0 2px 12px rgba(15, 23, 42, 0.04);
+}
+
+:root[data-theme='light'] .liquid-glass-modal {
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(20px) saturate(150%);
+  -webkit-backdrop-filter: blur(20px) saturate(150%);
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  box-shadow: 0 24px 60px rgba(15, 23, 42, 0.18);
+}
+
+:root[data-theme='light'] .liquid-glass-popover {
+  background: rgba(255, 255, 255, 0.98);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  box-shadow: 0 16px 38px rgba(15, 23, 42, 0.16);
+}
+
+:root[data-theme='light'] .liquid-glass-dock {
+  background: rgba(255, 255, 255, 0.9);
+  backdrop-filter: blur(20px) saturate(150%);
+  -webkit-backdrop-filter: blur(20px) saturate(150%);
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.12);
+}
+
+:root[data-theme='light'] .liquid-glass-pill {
+  background: rgba(15, 23, 42, 0.05);
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7);
+}
+
+:root[data-theme='light'] .liquid-glass-pill-active {
+  background: rgba(16, 185, 129, 0.13);
+  border: 1px solid rgba(5, 150, 105, 0.35);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.65);
+}
+
+:root[data-theme='light'] .liquid-glass-tile {
+  background: rgba(255, 255, 255, 0.72);
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85), 0 1px 3px rgba(15, 23, 42, 0.04);
+}
+
+:root[data-theme='light'] .liquid-glass-thead {
+  background: rgba(241, 245, 249, 0.95);
+  border-bottom: 1px solid rgba(15, 23, 42, 0.1);
+}
+
+:root[data-theme='light'] .liquid-glass-input {
+  background-color: #ffffff;
+  color: #0f172a;
+  border: 1px solid rgba(15, 23, 42, 0.18);
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+:root[data-theme='light'] .liquid-glass-input::placeholder {
+  color: #64748b;
+}
+
+:root[data-theme='light'] .liquid-glass-input:focus {
+  border-color: #059669;
+  box-shadow: 0 0 0 2px rgba(5, 150, 105, 0.2);
+}
+
+:root[data-theme='light'] .liquid-glass-crimson-btn {
+  background: linear-gradient(155deg, rgba(220, 38, 38, 0.1) 0%, rgba(255, 255, 255, 0.92) 100%);
+  border: 1px solid rgba(220, 38, 38, 0.3);
+  box-shadow: none;
+}
+
+:root[data-theme='light'] .glass-lens-active {
+  background: #ffffff;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08);
+}
+
+:root[data-theme='light'] .glass-lens-smoked {
+  background: rgba(15, 23, 42, 0.07);
+  border: 1px solid rgba(15, 23, 42, 0.16);
+  box-shadow: none;
+}
+
+:root[data-theme='light'] .glass-lens-cyan {
+  background: rgba(2, 132, 199, 0.12);
+  border: 1px solid rgba(2, 132, 199, 0.35);
+  box-shadow: none;
+}
+
+:root[data-theme='light'] .glass-lens-violet {
+  background: rgba(109, 40, 217, 0.12);
+  border: 1px solid rgba(109, 40, 217, 0.35);
+  box-shadow: none;
+}
+
+:root[data-theme='light'] .glass-lens-crimson {
+  background: rgba(220, 38, 38, 0.12);
+  border: 1px solid rgba(220, 38, 38, 0.35);
+  box-shadow: none;
+}
+
+:root[data-theme='light'] .glass-lens-amber {
+  background: rgba(217, 119, 6, 0.12);
+  border: 1px solid rgba(217, 119, 6, 0.35);
+  box-shadow: none;
+}
+
+:root[data-theme='light'] .commentary-shimmer {
+  background: linear-gradient(
+    90deg,
+    rgba(15, 23, 42, 0.06) 25%,
+    rgba(5, 150, 105, 0.14) 50%,
+    rgba(15, 23, 42, 0.06) 75%
+  );
+  background-size: 200% 100%;
+}
+
+/* Soft slate hairline replacements for white-alpha borders/dividers/hovers in Light Mode */
+:root[data-theme='light'] .border-white\/10,
+:root[data-theme='light'] .border-white\/\[0\.07\],
+:root[data-theme='light'] .border-white\/20 {
+  border-color: rgba(15, 23, 42, 0.1);
+}
+
+:root[data-theme='light'] .divide-white\/\[0\.06\] > :not([hidden]) ~ :not([hidden]) {
+  border-color: rgba(15, 23, 42, 0.08);
+}
+
+:root[data-theme='light'] .hover\:bg-white\/10:hover,
+:root[data-theme='light'] .hover\:bg-white\/15:hover {
+  background-color: rgba(15, 23, 42, 0.08);
+}
+
+:root[data-theme='light'] .hover\:bg-white\/\[0\.04\]:hover,
+:root[data-theme='light'] .hover\:bg-white\/\[0\.06\]:hover {
+  background-color: rgba(15, 23, 42, 0.04);
 }

@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { MessageSquare, Sparkles, Target } from 'lucide-react';
 import { api } from './api/client';
-import { AppShell, type NavTab } from './components/AppShell';
+import { AppShell, type MomentCallout, type NavTab, type StadiumSurge } from './components/AppShell';
 import { AskAiView } from './components/AskAiView';
 import { AuthModal } from './components/AuthModal';
 import { ChatView } from './components/ChatView';
@@ -13,11 +13,15 @@ import { ScoreboardCard } from './components/ScoreboardCard';
 import { ScorecardModal } from './components/ScorecardModal';
 import { useMatchSocket } from './hooks/useMatchSocket';
 import { useAuth } from './store/AuthContext';
-import type { Ball, Prediction, PredictionBucket } from './types/contract';
+import type { Ball, CommentaryLang, Prediction, PredictionBucket } from './types/contract';
+import { getBattingTeam } from './utils/cricket';
+import { playBatCrack, playWicketChime } from './utils/sound';
 
 type RightPanelTab = 'predict' | 'chat' | 'ask';
 
 const WICKET_ALERTS_KEY = 'krikbuzz.wicketAlerts';
+const LANG_STORAGE_KEY = 'krikbuzz.commentaryLang';
+const LIVE_AUDIO_KEY = 'krikbuzz.liveAudio';
 
 function readStoredWicketAlerts(): boolean {
   try {
@@ -25,6 +29,22 @@ function readStoredWicketAlerts(): boolean {
     return raw === null ? true : raw === 'true';
   } catch {
     return true;
+  }
+}
+
+function readStoredLang(): CommentaryLang {
+  try {
+    return window.localStorage.getItem(LANG_STORAGE_KEY) === 'hinglish' ? 'hinglish' : 'en';
+  } catch {
+    return 'en';
+  }
+}
+
+function readStoredLiveAudio(): boolean {
+  try {
+    return window.localStorage.getItem(LIVE_AUDIO_KEY) === 'true';
+  } catch {
+    return false;
   }
 }
 
@@ -38,7 +58,9 @@ export function App() {
     chatMessages,
     leaderboard,
     leaderboardVersion,
+    latestLiveBall,
     latestLiveWicket,
+    reactionEvents,
     connectionStatus,
     initialLoading,
     error,
@@ -57,6 +79,273 @@ export function App() {
   const [wicketAlertsEnabled, setWicketAlertsEnabled] = useState<boolean>(readStoredWicketAlerts);
   const [wicketToast, setWicketToast] = useState<Ball | null>(null);
 
+  const [lang, setLang] = useState<CommentaryLang>(readStoredLang);
+  const [liveAudioEnabled, setLiveAudioEnabled] = useState<boolean>(readStoredLiveAudio);
+  const [playingSeq, setPlayingSeq] = useState<number | null>(null);
+  const [loadingAudioSeq, setLoadingAudioSeq] = useState<number | null>(null);
+
+  const [stadiumSurge, setStadiumSurge] = useState<StadiumSurge>(null);
+  const [momentCallout, setMomentCallout] = useState<MomentCallout | null>(null);
+
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioObjectUrlRef = useRef<string | null>(null);
+  const audioAbortRef = useRef<AbortController | null>(null);
+  const audioBusyRef = useRef<boolean>(false);
+  const lastCelebratedSeqRef = useRef<number>(0);
+  const lastAutoPlayedSeqRef = useRef<number>(0);
+  const pendingLiveSeqRef = useRef<number | null>(null);
+
+  const stopAudio = useCallback(() => {
+    if (audioAbortRef.current) {
+      audioAbortRef.current.abort();
+      audioAbortRef.current = null;
+    }
+    if (audioRef.current) {
+      const active = audioRef.current;
+      active.onended = null;
+      active.onerror = null;
+      active.pause();
+      active.src = '';
+      audioRef.current = null;
+    }
+    if (audioObjectUrlRef.current) {
+      URL.revokeObjectURL(audioObjectUrlRef.current);
+      audioObjectUrlRef.current = null;
+    }
+    audioBusyRef.current = false;
+    setPlayingSeq(null);
+    setLoadingAudioSeq(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      stopAudio();
+    };
+  }, [stopAudio]);
+
+  const handleLangChange = useCallback((nextLang: CommentaryLang) => {
+    setLang(nextLang);
+    try {
+      window.localStorage.setItem(LANG_STORAGE_KEY, nextLang);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const handleToggleLiveAudio = useCallback(
+    (enabled: boolean) => {
+      setLiveAudioEnabled(enabled);
+      try {
+        window.localStorage.setItem(LIVE_AUDIO_KEY, String(enabled));
+      } catch {
+        // ignore storage errors
+      }
+      if (!enabled) {
+        stopAudio();
+      }
+    },
+    [stopAudio],
+  );
+
+  const triggerSfxFallback = useCallback((ball: Ball) => {
+    if (ball.isWicket) playWicketChime();
+    else if (ball.runsBat === 6) playBatCrack(true);
+    else if (ball.runsBat === 4) playBatCrack(false);
+  }, []);
+
+  /**
+   * Speak-When-Idle + Big-Moment Interrupt audio scheduler:
+   * - Manual click: always interrupts active fetch/clip and plays immediately.
+   * - Big moment (4 / 6 / W / 50 / 100): aborts in-flight routine fetch, stops active clip, plays immediately.
+   * - Routine ball: plays immediately if idle; cleanly skips if busy (zero queue lag).
+   */
+  const playBallAudio = useCallback(
+    async (
+      ball: Ball,
+      opts: { isBigMoment: boolean; isManual: boolean; allowSfxFallback: boolean },
+    ) => {
+      if (!match) return;
+      if (opts.isManual && playingSeq === ball.seq) {
+        stopAudio();
+        return;
+      }
+
+      if (!opts.isManual && !opts.isBigMoment && audioBusyRef.current) {
+        return;
+      }
+
+      stopAudio();
+      const controller = new AbortController();
+      audioAbortRef.current = controller;
+      audioBusyRef.current = true;
+      setLoadingAudioSeq(ball.seq);
+
+      try {
+        const url = api.getBallAudioUrl(match.id, ball.seq, lang);
+        const res = await fetch(url, { signal: controller.signal });
+        if (controller.signal.aborted) return;
+
+        if (res.status === 204 || !res.ok) {
+          audioAbortRef.current = null;
+          audioBusyRef.current = false;
+          setLoadingAudioSeq(null);
+          if (opts.allowSfxFallback) {
+            triggerSfxFallback(ball);
+          }
+          return;
+        }
+
+        const blob = await res.blob();
+        if (controller.signal.aborted) return;
+
+        if (blob.size === 0) {
+          audioAbortRef.current = null;
+          audioBusyRef.current = false;
+          setLoadingAudioSeq(null);
+          return;
+        }
+
+        const objUrl = URL.createObjectURL(blob);
+        audioObjectUrlRef.current = objUrl;
+        const audio = new Audio(objUrl);
+        audioRef.current = audio;
+
+        const finishIfCurrent = () => {
+          if (audioRef.current === audio) {
+            stopAudio();
+          }
+        };
+        audio.onended = finishIfCurrent;
+        audio.onerror = finishIfCurrent;
+
+        audioAbortRef.current = null;
+        setLoadingAudioSeq(null);
+        setPlayingSeq(ball.seq);
+
+        await audio.play().catch(() => {
+          if (audioRef.current === audio) {
+            stopAudio();
+            if (opts.allowSfxFallback) {
+              triggerSfxFallback(ball);
+            }
+          }
+        });
+      } catch {
+        if (controller.signal.aborted) return;
+        audioAbortRef.current = null;
+        audioBusyRef.current = false;
+        setLoadingAudioSeq(null);
+        if (opts.allowSfxFallback) {
+          triggerSfxFallback(ball);
+        }
+      }
+    },
+    [match, lang, playingSeq, stopAudio, triggerSfxFallback],
+  );
+
+  // Helper computing whether a ball crossed a 50/100 milestone or is a boundary/wicket
+  const isBigMomentBall = useCallback(
+    (ball: Ball): { isBig: boolean; hitFifty: boolean; hitCentury: boolean } => {
+      let batterRunsAfter = 0;
+      for (const b of balls) {
+        if (b.innings === ball.innings && b.seq <= ball.seq && b.batsman === ball.batsman) {
+          batterRunsAfter += b.runsBat;
+        }
+      }
+      const batterRunsBefore = batterRunsAfter - ball.runsBat;
+      const hitCentury = batterRunsBefore < 100 && batterRunsAfter >= 100;
+      const hitFifty = batterRunsBefore < 50 && batterRunsAfter >= 50;
+      const isBig = ball.isWicket || ball.runsBat === 6 || ball.runsBat === 4 || hitFifty || hitCentury;
+      return { isBig, hitFifty, hitCentury };
+    },
+    [balls],
+  );
+
+  // Reactive Stadium Orbs & Broadcast Callouts (fire immediately on live incoming ball)
+  useEffect(() => {
+    if (!latestLiveBall || latestLiveBall.seq <= lastCelebratedSeqRef.current) return;
+    lastCelebratedSeqRef.current = latestLiveBall.seq;
+    if (latestLiveBall.seq > lastAutoPlayedSeqRef.current) {
+      pendingLiveSeqRef.current = latestLiveBall.seq;
+    }
+
+    const { hitFifty, hitCentury } = isBigMomentBall(latestLiveBall);
+    let surge: StadiumSurge = null;
+    let callout: MomentCallout | null = null;
+
+    if (latestLiveBall.isWicket) {
+      surge = 'wicket';
+      callout = {
+        key: latestLiveBall.seq,
+        kind: 'wicket',
+        text: `WICKET! • ${latestLiveBall.batsman}`,
+      };
+    } else if (hitCentury) {
+      surge = 'milestone';
+      callout = {
+        key: latestLiveBall.seq,
+        kind: 'milestone',
+        text: `CENTURY! • ${latestLiveBall.batsman}`,
+      };
+    } else if (hitFifty) {
+      surge = 'milestone';
+      callout = {
+        key: latestLiveBall.seq,
+        kind: 'milestone',
+        text: `HALF-CENTURY! • ${latestLiveBall.batsman}`,
+      };
+    } else if (latestLiveBall.runsBat === 6) {
+      surge = 'six';
+      callout = {
+        key: latestLiveBall.seq,
+        kind: 'six',
+        text: `MASSIVE SIX! • ${latestLiveBall.batsman}`,
+      };
+    }
+
+    let surgeTimer: number | null = null;
+    if (surge && callout) {
+      setStadiumSurge(surge);
+      setMomentCallout(callout);
+      const duration = surge === 'wicket' ? 2500 : 2300;
+      surgeTimer = window.setTimeout(() => {
+        setStadiumSurge(null);
+        setMomentCallout((prev) => (prev?.key === latestLiveBall.seq ? null : prev));
+      }, duration);
+    }
+
+    return () => {
+      if (surgeTimer !== null) window.clearTimeout(surgeTimer);
+    };
+  }, [latestLiveBall, isBigMomentBall]);
+
+  // Continuous T20 Audio Scheduler: trigger auto-play as soon as the pending LIVE ball gets commentary
+  useEffect(() => {
+    if (!liveAudioEnabled) return;
+    const pendingSeq = pendingLiveSeqRef.current;
+    if (pendingSeq === null || pendingSeq <= lastAutoPlayedSeqRef.current) return;
+
+    const targetBall = balls.find((b) => b.seq === pendingSeq);
+    if (!targetBall) return;
+
+    const activeText =
+      lang === 'hinglish' && targetBall.commentaryHinglish
+        ? targetBall.commentaryHinglish
+        : targetBall.commentary;
+
+    if (!activeText || activeText.trim().length === 0) return;
+
+    lastAutoPlayedSeqRef.current = targetBall.seq;
+    pendingLiveSeqRef.current = null;
+
+    const { isBig } = isBigMomentBall(targetBall);
+    void playBallAudio(targetBall, {
+      isBigMoment: isBig,
+      isManual: false,
+      allowSfxFallback: isBig,
+    });
+  }, [balls, lang, liveAudioEnabled, isBigMomentBall, playBallAudio]);
+
   const handleToggleWicketAlerts = useCallback((enabled: boolean) => {
     setWicketAlertsEnabled(enabled);
     try {
@@ -64,22 +353,53 @@ export function App() {
     } catch {
       // ignore storage errors
     }
+    if (
+      enabled &&
+      typeof Notification !== 'undefined' &&
+      Notification.permission === 'default'
+    ) {
+      void Notification.requestPermission().catch(() => undefined);
+    }
     if (!enabled) setWicketToast(null);
   }, []);
 
-  // Show sleek crimson Liquid Glass toast banner whenever a live wicket ball lands
+  // Show sleek crimson Liquid Glass toast banner (and native alert when tab is hidden) on live wickets
   useEffect(() => {
     if (!latestLiveWicket || !wicketAlertsEnabled) return;
     setWicketToast(latestLiveWicket);
+
+    if (
+      match &&
+      typeof Notification !== 'undefined' &&
+      Notification.permission === 'granted' &&
+      document.hidden === true
+    ) {
+      try {
+        const battingTeam = scorecard
+          ? getBattingTeam(match.teamA, match.teamB, scorecard.innings)
+          : match.teamA;
+        const dismissal = latestLiveWicket.wicketType
+          ? latestLiveWicket.wicketType.replace(/_/g, ' ').toLowerCase()
+          : 'out';
+        new Notification('WICKET! • Krikbuzz Live', {
+          body: `${latestLiveWicket.batsman} out (${dismissal}) • ${battingTeam} ${scorecard?.runs ?? 0}/${scorecard?.wickets ?? 0} (${scorecard?.overs ?? '0.0'} ov)`,
+          icon: '/icon.svg',
+        });
+      } catch {
+        // ignore notification errors in restricted contexts
+      }
+    }
+
     const timer = window.setTimeout(() => {
       setWicketToast((prev) => (prev?.seq === latestLiveWicket.seq ? null : prev));
     }, 5500);
     return () => window.clearTimeout(timer);
-  }, [latestLiveWicket, wicketAlertsEnabled]);
+  }, [latestLiveWicket, wicketAlertsEnabled, match, scorecard]);
 
   // Clear active game prediction locks when demo loops to a new game
   useEffect(() => {
     setPredictionsByKey(new Map());
+    setMyPredictions([]);
   }, [gameEpoch]);
 
   // Hydrate logged-in user's real predictions & points on login, game loop, or leaderboard settlement
@@ -102,7 +422,6 @@ export function App() {
             if (p.status === 'PENDING') {
               next.set(`${gameEpoch}:${p.innings}:${p.over}`, p);
             } else {
-              // Update already-tracked session picks with settled points
               const key = `${gameEpoch}:${p.innings}:${p.over}`;
               const existing = next.get(key);
               if (existing && existing.id === p.id) {
@@ -173,6 +492,7 @@ export function App() {
       return (
         <ChatView
           matchId={match.id}
+          gameEpoch={gameEpoch}
           messages={chatMessages}
           connectionStatus={connectionStatus}
           user={user}
@@ -203,6 +523,8 @@ export function App() {
         onToggleWicketAlerts={handleToggleWicketAlerts}
         wicketToast={wicketToast}
         onDismissWicketToast={() => setWicketToast(null)}
+        stadiumSurge={stadiumSurge}
+        momentCallout={momentCallout}
       >
         {initialLoading ? (
           <div className="space-y-4">
@@ -234,6 +556,7 @@ export function App() {
                     match={match}
                     scorecard={scorecard}
                     balls={balls}
+                    reactionEvents={reactionEvents}
                     isAdmin={user?.role === 'admin'}
                     onOpenScorecard={() => setScorecardOpen(true)}
                   />
@@ -246,6 +569,15 @@ export function App() {
                     onSubmitPrediction={handleSubmitPrediction}
                     isAuthenticated={user !== null}
                     onRequireAuth={() => setAuthOpen(true)}
+                    lang={lang}
+                    onLangChange={handleLangChange}
+                    liveAudioEnabled={liveAudioEnabled}
+                    onToggleLiveAudio={handleToggleLiveAudio}
+                    playingSeq={playingSeq}
+                    loadingAudioSeq={loadingAudioSeq}
+                    onPlayBallAudio={(b) =>
+                      void playBallAudio(b, { isBigMoment: false, isManual: true, allowSfxFallback: false })
+                    }
                   />
                 </>
               ) : (
@@ -269,6 +601,7 @@ export function App() {
                   match={match}
                   scorecard={scorecard}
                   balls={balls}
+                  reactionEvents={reactionEvents}
                   isAdmin={user?.role === 'admin'}
                   onOpenScorecard={() => setScorecardOpen(true)}
                 />
@@ -281,6 +614,15 @@ export function App() {
                   onSubmitPrediction={handleSubmitPrediction}
                   isAuthenticated={user !== null}
                   onRequireAuth={() => setAuthOpen(true)}
+                  lang={lang}
+                  onLangChange={handleLangChange}
+                  liveAudioEnabled={liveAudioEnabled}
+                  onToggleLiveAudio={handleToggleLiveAudio}
+                  playingSeq={playingSeq}
+                  loadingAudioSeq={loadingAudioSeq}
+                  onPlayBallAudio={(b) =>
+                    void playBallAudio(b, { isBigMoment: false, isManual: true, allowSfxFallback: false })
+                  }
                 />
               </div>
 

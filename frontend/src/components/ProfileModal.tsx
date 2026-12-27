@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
-import { Bell, LogOut, ShieldCheck, Target, Trophy, User as UserIcon, X } from 'lucide-react';
+import { Bell, LogOut, Moon, ShieldCheck, Sun, Target, Trophy, User as UserIcon, X } from 'lucide-react';
 import { useAuth } from '../store/AuthContext';
+import { useTheme } from '../store/ThemeContext';
 import type { LeaderboardEntry, Prediction } from '../types/contract';
 import { getInitials } from '../utils/cricket';
 
@@ -22,6 +23,7 @@ export function ProfileModal({
   onToggleWicketAlerts,
 }: ProfileModalProps) {
   const { user, logout } = useAuth();
+  const { theme, toggleTheme } = useTheme();
 
   useEffect(() => {
     if (!open) return;
@@ -110,7 +112,7 @@ export function ProfileModal({
                 Wicket Alerts
               </div>
               <p className="text-[11px] text-on-surface-variant mt-0.5">
-                Show a live toast banner when a wicket falls
+                Live banner &amp; browser notification in background tabs on wickets
               </p>
             </div>
             <button
@@ -120,12 +122,45 @@ export function ProfileModal({
               aria-label="Toggle wicket alerts"
               onClick={() => onToggleWicketAlerts(!wicketAlertsEnabled)}
               className={`relative w-11 h-6 rounded-full transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
-                wicketAlertsEnabled ? 'bg-primary' : 'bg-white/15'
+                wicketAlertsEnabled ? 'bg-primary' : 'bg-slate-900/20 dark:bg-white/15'
               }`}
             >
               <span
                 className={`block w-5 h-5 rounded-full bg-white shadow transition-transform duration-150 ${
                   wicketAlertsEnabled ? 'translate-x-[22px]' : 'translate-x-[2px]'
+                }`}
+              />
+            </button>
+          </div>
+
+          {/* Appearance / Light & Dark Theme toggle */}
+          <div className="liquid-glass-tile px-3.5 py-3 flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="text-[13px] font-semibold text-on-surface inline-flex items-center gap-1.5">
+                {theme === 'dark' ? (
+                  <Moon className="w-3.5 h-3.5 text-four-cyan-light" />
+                ) : (
+                  <Sun className="w-3.5 h-3.5 text-extra-amber-light" />
+                )}
+                Appearance
+              </div>
+              <p className="text-[11px] text-on-surface-variant mt-0.5">
+                {theme === 'dark' ? 'Stadium Night (Dark)' : 'Daylight Stadium (Light)'}
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={theme === 'light'}
+              aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+              onClick={toggleTheme}
+              className={`relative w-11 h-6 rounded-full transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
+                theme === 'light' ? 'bg-primary' : 'bg-slate-900/20 dark:bg-white/15'
+              }`}
+            >
+              <span
+                className={`block w-5 h-5 rounded-full bg-white shadow transition-transform duration-150 ${
+                  theme === 'light' ? 'translate-x-[22px]' : 'translate-x-[2px]'
                 }`}
               />
             </button>

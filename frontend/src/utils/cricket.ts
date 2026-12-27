@@ -132,6 +132,7 @@ export function isOutOfScopeAnswer(answer: string): boolean {
   const patterns = [
     'only answer',
     'not in the match data',
+    'do not have that information',
     'do not have information',
     "don't have information",
     "don't have that information",

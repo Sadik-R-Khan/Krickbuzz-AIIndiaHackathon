@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
+import { saveOfflineScorecard } from '../utils/offlineScorecard';
 import type {
   Ball,
   ChatMessage,
   CompactScorecard,
   LeaderboardEntry,
   MatchSummary,
+  ReactionEvent,
   WsBallMessage,
   WsIncomingMessage,
 } from '../types/contract';
@@ -21,7 +23,9 @@ export interface MatchSocketState {
   chatMessages: ChatMessage[];
   leaderboard: LeaderboardEntry[];
   leaderboardVersion: number;
+  latestLiveBall: Ball | null;
   latestLiveWicket: Ball | null;
+  reactionEvents: ReactionEvent[];
   connectionStatus: ConnectionStatus;
   initialLoading: boolean;
   error: string | null;
@@ -49,6 +53,7 @@ function fromWsBall(msg: WsBallMessage, existing?: Ball): Ball {
     dismissedPlayer: existing?.dismissedPlayer ?? (msg.isWicket ? msg.batsman : null),
     fielder: existing?.fielder ?? null,
     commentary: msg.commentary ?? existing?.commentary ?? null,
+    commentaryHinglish: msg.commentaryHinglish ?? existing?.commentaryHinglish ?? null,
     createdAt: existing?.createdAt ?? new Date().toISOString(),
   };
 }
@@ -75,7 +80,9 @@ export function useMatchSocket(preferredMatchId = 'demo'): MatchSocketState {
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
   const [leaderboardVersion, setLeaderboardVersion] = useState<number>(0);
+  const [latestLiveBall, setLatestLiveBall] = useState<Ball | null>(null);
   const [latestLiveWicket, setLatestLiveWicket] = useState<Ball | null>(null);
+  const [reactionEvents, setReactionEvents] = useState<ReactionEvent[]>([]);
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('reconnecting');
   const [initialLoading, setInitialLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
@@ -160,6 +167,7 @@ export function useMatchSocket(preferredMatchId = 'demo'): MatchSocketState {
           const resetDetected = isNewGameReset(latestBallRef.current, msg);
           if (resetDetected) {
             setGameEpoch((e) => e + 1);
+            setChatMessages([]);
           }
 
           const existingBefore = latestBallRef.current;
@@ -167,8 +175,11 @@ export function useMatchSocket(preferredMatchId = 'demo'): MatchSocketState {
             msg,
             existingBefore && existingBefore.seq === msg.seq ? existingBefore : undefined,
           );
-          if (bootstrappedRef.current && isFreshSeq && mergedForAlert.isWicket) {
-            setLatestLiveWicket(mergedForAlert);
+          if (bootstrappedRef.current && isFreshSeq) {
+            setLatestLiveBall(mergedForAlert);
+            if (mergedForAlert.isWicket) {
+              setLatestLiveWicket(mergedForAlert);
+            }
           }
 
           setBallsMap((prev) => {
@@ -203,16 +214,42 @@ export function useMatchSocket(preferredMatchId = 'demo'): MatchSocketState {
           setBallsMap((prev) => {
             const existing = prev.get(msg.seq);
             if (!existing) return prev;
-            if (existing.commentary === msg.commentary) return prev;
+            const nextHinglish = msg.commentaryHinglish ?? existing.commentaryHinglish ?? null;
+            if (existing.commentary === msg.commentary && existing.commentaryHinglish === nextHinglish) {
+              return prev;
+            }
             const next = new Map(prev);
-            next.set(msg.seq, { ...existing, commentary: msg.commentary });
+            next.set(msg.seq, {
+              ...existing,
+              commentary: msg.commentary,
+              commentaryHinglish: nextHinglish,
+            });
             return next;
+          });
+          return;
+        }
+
+        if (msg.type === 'reaction') {
+          const ev: ReactionEvent = {
+            id: msg.id,
+            matchId: msg.matchId,
+            emoji: msg.emoji,
+            ts: msg.ts,
+          };
+          setReactionEvents((prev) => {
+            if (prev.some((r) => r.id === ev.id)) return prev;
+            return [...prev, ev].slice(-16);
           });
           return;
         }
 
         if (msg.type === 'chat') {
           appendChatMessage(msg.message);
+          return;
+        }
+
+        if (msg.type === 'chat_reset') {
+          setChatMessages([]);
           return;
         }
 
@@ -279,6 +316,14 @@ export function useMatchSocket(preferredMatchId = 'demo'): MatchSocketState {
         }
         setInitialLoading(false);
 
+        // Background-cache the full scorecard so Offline Scorecard works even before opening the modal
+        void api
+          .getMatch(selected.id)
+          .then((fullDetail) => {
+            if (!cancelled) saveOfflineScorecard(fullDetail);
+          })
+          .catch(() => undefined);
+
         openWebSocket(selected.id);
       } catch (err) {
         if (cancelled) return;
@@ -315,7 +360,9 @@ export function useMatchSocket(preferredMatchId = 'demo'): MatchSocketState {
     chatMessages,
     leaderboard,
     leaderboardVersion,
+    latestLiveBall,
     latestLiveWicket,
+    reactionEvents,
     connectionStatus,
     initialLoading,
     error,

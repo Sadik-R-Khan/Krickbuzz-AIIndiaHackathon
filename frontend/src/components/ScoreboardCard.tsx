@@ -1,14 +1,18 @@
 import { useMemo, useState } from 'react';
 import { ArrowRight, Zap } from 'lucide-react';
 import { api } from '../api/client';
-import type { Ball, CompactScorecard, MatchSummary } from '../types/contract';
+import type { Ball, CompactScorecard, MatchSummary, ReactionEvent } from '../types/contract';
 import { computeRequiredRunRate, getBattingTeam } from '../utils/cricket';
 import { BallBadge } from './BallBadge';
+import { PlayerAvatar } from './PlayerAvatar';
+import { ReactionBar } from './ReactionBar';
+import { TeamFlag } from './TeamFlag';
 
 interface ScoreboardCardProps {
   match: MatchSummary;
   scorecard: CompactScorecard;
   balls: Ball[];
+  reactionEvents: ReactionEvent[];
   isAdmin: boolean;
   onOpenScorecard: () => void;
 }
@@ -30,6 +34,7 @@ export function ScoreboardCard({
   match,
   scorecard,
   balls,
+  reactionEvents,
   isAdmin,
   onOpenScorecard,
 }: ScoreboardCardProps) {
@@ -107,18 +112,24 @@ export function ScoreboardCard({
   return (
     <section className="liquid-glass-hero overflow-hidden" aria-label="Live scoreboard">
       <div className="p-4 space-y-3">
-        {/* Top metadata row */}
+        {/* Top metadata row: [Flag] IND [VS] AUS [Flag] */}
         <div className="flex items-start justify-between gap-2">
           <div className="min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
-              <h1 className="font-display text-[20px] font-bold leading-6 tracking-wide text-on-surface uppercase">
-                {match.teamA} <span className="text-on-surface-variant font-normal">vs</span> {match.teamB}
+              <h1 className="inline-flex items-center gap-1.5 font-display text-[20px] font-bold leading-6 tracking-wide text-on-surface uppercase whitespace-nowrap">
+                <TeamFlag teamCode={match.teamA} size="md" />
+                <span>{match.teamA}</span>
+                <span className="liquid-glass-pill rounded px-1.5 py-0.5 font-sans text-[10px] font-bold tracking-wider text-on-surface-variant leading-none">
+                  VS
+                </span>
+                <span>{match.teamB}</span>
+                <TeamFlag teamCode={match.teamB} size="md" />
               </h1>
               <span className="liquid-glass-pill rounded-full px-2 py-0.5 text-[11px] font-semibold text-on-surface-variant whitespace-nowrap">
                 {scorecard.innings === 1 ? '1st Inn' : '2nd Inn'}
               </span>
             </div>
-            <p className="text-[12px] text-on-surface-variant truncate mt-0.5">{match.venue}</p>
+            <p className="text-[12px] text-on-surface-variant truncate mt-1">{match.venue}</p>
           </div>
 
           {isAdmin && (
@@ -148,26 +159,36 @@ export function ScoreboardCard({
           </div>
         )}
 
-        {/* Hero Score & Rates */}
+        {/* Hero Score, Active Striker Portrait & Rates */}
         <div
-          className="flex items-end justify-between gap-3 pt-0.5"
+          className="flex items-center justify-between gap-2.5 sm:gap-3 pt-0.5"
           aria-live="polite"
           aria-atomic="true"
         >
-          <div className="flex items-baseline gap-2.5 min-w-0">
-            <span className="text-[13px] font-semibold tracking-wider text-on-primary-container uppercase">
-              {battingTeam}
-            </span>
-            <span className="font-score text-score-hero text-on-surface tabular-nums leading-none">
-              {scorecard.runs}/{scorecard.wickets}
-            </span>
+          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+            {striker && (
+              <PlayerAvatar
+                name={striker.name}
+                teamCode={battingTeam}
+                size="hero"
+                isStriker
+              />
+            )}
+            <div className="flex items-baseline gap-2 min-w-0">
+              <span className="text-[12px] sm:text-[13px] font-semibold tracking-wider text-on-primary-container uppercase shrink-0">
+                {battingTeam}
+              </span>
+              <span className="font-score text-[42px] sm:text-score-hero text-on-surface tabular-nums leading-none whitespace-nowrap">
+                {scorecard.runs}/{scorecard.wickets}
+              </span>
+            </div>
           </div>
 
           <div className="text-right shrink-0 space-y-0.5">
             <div className="text-[14px] font-semibold text-on-surface tabular-nums leading-tight">
               {scorecard.overs} <span className="text-on-surface-variant font-normal text-[12px]">ov</span>
             </div>
-            <div className="flex items-center justify-end gap-2.5 text-[11px] text-on-surface-variant tabular-nums">
+            <div className="flex items-center justify-end gap-2 text-[11px] text-on-surface-variant tabular-nums">
               <span>
                 CRR <strong className="text-on-surface font-semibold">{scorecard.runRate.toFixed(2)}</strong>
               </span>
@@ -186,12 +207,13 @@ export function ScoreboardCard({
           </p>
         )}
 
-        {/* Readable 2-row batter / bowler strip + Scorecard button */}
+        {/* Readable 2-row batter / bowler strip with PlayerAvatars + Scorecard button */}
         <div className="pt-2.5 border-t border-white/10 space-y-2">
-          <div className="grid grid-cols-1 gap-1.5 text-[13px]">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-3 flex-wrap min-w-0">
-                {striker ? (
+          <div className="grid grid-cols-1 gap-2 text-[13px]">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              {striker ? (
+                <div className="inline-flex items-center gap-2 min-w-0">
+                  <PlayerAvatar name={striker.name} teamCode={battingTeam} size="sm" isStriker />
                   <span className="text-on-surface font-medium whitespace-nowrap">
                     {striker.name}
                     <span className="text-primary ml-0.5">*</span>{' '}
@@ -200,10 +222,13 @@ export function ScoreboardCard({
                       <span className="text-on-surface-variant font-normal text-[12px]">({striker.balls})</span>
                     </span>
                   </span>
-                ) : (
-                  <span className="text-on-surface-variant">Waiting for first ball…</span>
-                )}
-                {nonStriker && nonStriker.name !== striker?.name && (
+                </div>
+              ) : (
+                <span className="text-on-surface-variant">Waiting for first ball…</span>
+              )}
+              {nonStriker && nonStriker.name !== striker?.name && (
+                <div className="inline-flex items-center gap-2 min-w-0">
+                  <PlayerAvatar name={nonStriker.name} teamCode={battingTeam} size="sm" />
                   <span className="text-on-surface-variant whitespace-nowrap">
                     {nonStriker.name}{' '}
                     <span className="tabular-nums text-on-surface/90">
@@ -211,22 +236,25 @@ export function ScoreboardCard({
                       <span className="text-on-surface-variant text-[12px]">({nonStriker.balls})</span>
                     </span>
                   </span>
-                )}
-              </div>
+                </div>
+              )}
             </div>
 
             <div className="flex items-center justify-between gap-2">
-              <div className="min-w-0 text-[12px] text-on-surface-variant">
+              <div className="inline-flex items-center gap-2 min-w-0 text-[12px] text-on-surface-variant">
                 {bowler ? (
-                  <span className="whitespace-nowrap">
-                    <span className="text-on-surface/90 font-medium">{bowler.name}</span>{' '}
-                    <span className="tabular-nums text-on-surface font-semibold">
-                      {bowler.wickets}/{bowler.runsConceded}
-                    </span>{' '}
-                    <span className="tabular-nums">
-                      ({Math.floor(bowler.legalBalls / 6)}.{bowler.legalBalls % 6} ov)
+                  <>
+                    <PlayerAvatar name={bowler.name} teamCode={bowlingTeam} size="sm" />
+                    <span className="whitespace-nowrap truncate">
+                      <span className="text-on-surface/90 font-medium">{bowler.name}</span>{' '}
+                      <span className="tabular-nums text-on-surface font-semibold">
+                        {bowler.wickets}/{bowler.runsConceded}
+                      </span>{' '}
+                      <span className="tabular-nums">
+                        ({Math.floor(bowler.legalBalls / 6)}.{bowler.legalBalls % 6} ov)
+                      </span>
                     </span>
-                  </span>
+                  </>
                 ) : (
                   <span>Bowling: {bowlingTeam}</span>
                 )}
@@ -245,18 +273,22 @@ export function ScoreboardCard({
         </div>
       </div>
 
-      {/* Integrated "This Over" recessed Liquid Glass tray */}
-      <div className="liquid-glass-tray px-4 py-2.5 flex items-center gap-3">
-        <span className="text-[11px] font-semibold uppercase tracking-wider text-on-surface-variant whitespace-nowrap shrink-0 tabular-nums">
-          Over {currentOverDisplay}
-        </span>
-        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-          {thisOverBalls.length > 0 ? (
-            thisOverBalls.map((ball) => <BallBadge key={ball.seq} ball={ball} size="sm" />)
-          ) : (
-            <span className="text-[12px] text-on-surface-variant">No balls bowled yet</span>
-          )}
+      {/* Integrated "This Over" + Live Crowd Reaction Wave recessed Liquid Glass tray */}
+      <div className="liquid-glass-tray px-4 py-2.5">
+        <div className="flex items-center gap-3">
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-on-surface-variant whitespace-nowrap shrink-0 tabular-nums">
+            Over {currentOverDisplay}
+          </span>
+          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+            {thisOverBalls.length > 0 ? (
+              thisOverBalls.map((ball) => <BallBadge key={ball.seq} ball={ball} size="sm" />)
+            ) : (
+              <span className="text-[12px] text-on-surface-variant">No balls bowled yet</span>
+            )}
+          </div>
         </div>
+
+        <ReactionBar matchId={match.id} reactionEvents={reactionEvents} />
       </div>
     </section>
   );

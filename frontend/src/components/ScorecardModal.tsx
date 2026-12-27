@@ -1,7 +1,14 @@
 import { useEffect, useState } from 'react';
-import { RefreshCw, X } from 'lucide-react';
+import { RefreshCw, WifiOff, X } from 'lucide-react';
 import { api } from '../api/client';
 import type { MatchDetail } from '../types/contract';
+import {
+  formatCachedTime,
+  readOfflineScorecard,
+  saveOfflineScorecard,
+} from '../utils/offlineScorecard';
+import { PlayerAvatar } from './PlayerAvatar';
+import { TeamFlag } from './TeamFlag';
 
 interface ScorecardModalProps {
   matchId: string;
@@ -14,16 +21,37 @@ export function ScorecardModal({ matchId, open, onClose }: ScorecardModalProps) 
   const [activeInnings, setActiveInnings] = useState<number>(1);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [offlineSavedAt, setOfflineSavedAt] = useState<string | null>(null);
+
+  const applyCached = (): boolean => {
+    const cached = readOfflineScorecard(matchId);
+    if (!cached) return false;
+    setDetail(cached.detail);
+    setActiveInnings(cached.detail.currentInnings);
+    setOfflineSavedAt(cached.savedAt);
+    return true;
+  };
 
   const loadScorecard = async () => {
     setLoading(true);
     setError(null);
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      if (!applyCached()) {
+        setError('Offline and no cached scorecard is available yet.');
+      }
+      setLoading(false);
+      return;
+    }
     try {
       const data = await api.getMatch(matchId);
       setDetail(data);
       setActiveInnings(data.currentInnings);
+      setOfflineSavedAt(null);
+      saveOfflineScorecard(data);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load scorecard.');
+      if (!applyCached()) {
+        setError(err instanceof Error ? err.message : 'Unable to load scorecard.');
+      }
     } finally {
       setLoading(false);
     }
@@ -99,6 +127,13 @@ export function ScorecardModal({ matchId, open, onClose }: ScorecardModalProps) 
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-4 space-y-4">
+          {offlineSavedAt && (
+            <div className="glass-lens-amber rounded-full px-3 py-1.5 inline-flex items-center gap-1.5 text-[11px] font-semibold text-extra-amber-light">
+              <WifiOff className="w-3.5 h-3.5 shrink-0" />
+              <span>Offline — showing cached scorecard (updated {formatCachedTime(offlineSavedAt)})</span>
+            </div>
+          )}
+
           {error && (
             <div className="liquid-glass-wicket p-3 text-[13px] text-wicket-crimson-light">
               {error}
@@ -123,7 +158,7 @@ export function ScorecardModal({ matchId, open, onClose }: ScorecardModalProps) 
                     type="button"
                     disabled={!exists}
                     onClick={() => setActiveInnings(num)}
-                    className={`min-h-[36px] rounded-full text-[12px] font-semibold px-3 whitespace-nowrap transition-colors ${
+                    className={`min-h-[36px] rounded-full inline-flex items-center justify-center gap-1.5 text-[12px] font-semibold px-2.5 whitespace-nowrap transition-colors ${
                       active
                         ? 'glass-lens-active text-on-surface'
                         : exists
@@ -131,9 +166,10 @@ export function ScorecardModal({ matchId, open, onClose }: ScorecardModalProps) 
                           : 'text-on-surface-variant/40 cursor-not-allowed'
                     }`}
                   >
-                    {num === 1 ? '1st Innings' : '2nd Innings'}
+                    {innData && <TeamFlag teamCode={innData.battingTeam} size="sm" />}
+                    <span>{num === 1 ? '1st Inn' : '2nd Inn'}</span>
                     {innData && (
-                      <span className="ml-1.5 tabular-nums text-[11px] opacity-80">
+                      <span className="tabular-nums text-[11px] opacity-85">
                         {innData.runs}/{innData.wickets}
                       </span>
                     )}
@@ -148,7 +184,8 @@ export function ScorecardModal({ matchId, open, onClose }: ScorecardModalProps) 
               {/* Summary strip */}
               <div className="liquid-glass-tile px-3.5 py-2.5 flex items-center justify-between gap-2">
                 <div>
-                  <span className="text-[12px] font-semibold uppercase tracking-wide text-on-primary-container">
+                  <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold uppercase tracking-wide text-on-primary-container">
+                    <TeamFlag teamCode={selected.battingTeam} size="sm" />
                     {selected.battingTeam}
                   </span>
                   <div className="font-score text-[32px] font-bold leading-none text-on-surface tabular-nums mt-0.5">
@@ -200,11 +237,21 @@ export function ScorecardModal({ matchId, open, onClose }: ScorecardModalProps) 
                         selected.batters.map((b) => (
                           <tr key={b.name}>
                             <td className="px-3.5 py-2">
-                              <div className="font-semibold text-on-surface whitespace-nowrap">
-                                {b.name}
-                                {!b.out && <span className="text-primary ml-0.5">*</span>}
+                              <div className="flex items-center gap-2">
+                                <PlayerAvatar
+                                  name={b.name}
+                                  teamCode={selected.battingTeam}
+                                  size="sm"
+                                  isStriker={!b.out}
+                                />
+                                <div className="min-w-0">
+                                  <div className="font-semibold text-on-surface whitespace-nowrap">
+                                    {b.name}
+                                    {!b.out && <span className="text-primary ml-0.5">*</span>}
+                                  </div>
+                                  <div className="text-[11px] text-on-surface-variant">{b.dismissal}</div>
+                                </div>
                               </div>
-                              <div className="text-[11px] text-on-surface-variant">{b.dismissal}</div>
                             </td>
                             <td className="text-right px-2 py-2 font-semibold text-on-surface tabular-nums">{b.runs}</td>
                             <td className="text-right px-2 py-2 text-on-surface-variant tabular-nums">{b.balls}</td>
@@ -255,7 +302,16 @@ export function ScorecardModal({ matchId, open, onClose }: ScorecardModalProps) 
                       ) : (
                         selected.bowlers.map((bw) => (
                           <tr key={bw.name}>
-                            <td className="px-3.5 py-2 font-semibold text-on-surface whitespace-nowrap">{bw.name}</td>
+                            <td className="px-3.5 py-2">
+                              <div className="inline-flex items-center gap-2">
+                                <PlayerAvatar
+                                  name={bw.name}
+                                  teamCode={selected.bowlingTeam}
+                                  size="sm"
+                                />
+                                <span className="font-semibold text-on-surface whitespace-nowrap">{bw.name}</span>
+                              </div>
+                            </td>
                             <td className="text-right px-2 py-2 text-on-surface-variant tabular-nums">{bw.overs}</td>
                             <td className="text-right px-2 py-2 text-on-surface-variant tabular-nums">{bw.runsConceded}</td>
                             <td className="text-right px-2 py-2 font-semibold text-on-primary-container tabular-nums">{bw.wickets}</td>
