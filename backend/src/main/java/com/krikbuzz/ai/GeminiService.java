@@ -15,13 +15,16 @@ import com.krikbuzz.ws.MatchHub;
 import com.krikbuzz.ws.WsMessages;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.MediaType;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.event.TransactionPhase;
 import org.springframework.transaction.event.TransactionalEventListener;
+import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestClient;
 
 import java.time.Duration;
@@ -30,11 +33,16 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicLong;
 
 @Service
 public class GeminiService {
 
     private static final Logger log = LoggerFactory.getLogger(GeminiService.class);
+
+    public static final String DEVANAGARI_CACHE_PREFIX = "krikbuzz:tts:devanagari:";
+    public static final Duration DEVANAGARI_TTL = Duration.ofMinutes(15);
+    private static final long RATE_LIMIT_COOLDOWN_MS = 60_000L;
 
     private static final String SUMMARY_CACHE_PREFIX = "krikbuzz:summary:";
     private static final Duration SUMMARY_TTL = Duration.ofMinutes(3);
@@ -46,14 +54,32 @@ public class GeminiService {
     private final MatchService matchService;
     private final MatchHub matchHub;
     private final StringRedisTemplate redisTemplate;
+    private final String commentaryModel;
 
+    // Independent per-model 60-second 429 circuit breakers
+    private final AtomicLong commentaryCooldownUntilMs = new AtomicLong(0L);
+    private final AtomicLong mainModelCooldownUntilMs = new AtomicLong(0L);
+
+    public GeminiService(
+            RestClient geminiRestClient,
+            ObjectMapper objectMapper,
+            AppProperties properties,
+            MatchService matchService,
+            MatchHub matchHub,
+            StringRedisTemplate redisTemplate
+    ) {
+        this(geminiRestClient, objectMapper, properties, matchService, matchHub, redisTemplate, "gemma-4-26b-a4b-it");
+    }
+
+    @Autowired
     public GeminiService(
             @Qualifier("geminiRestClient") RestClient geminiRestClient,
             ObjectMapper objectMapper,
             AppProperties properties,
             MatchService matchService,
             MatchHub matchHub,
-            StringRedisTemplate redisTemplate
+            StringRedisTemplate redisTemplate,
+            @Value("${app.gemini.commentary-model:gemma-4-26b-a4b-it}") String commentaryModel
     ) {
         this.geminiRestClient = geminiRestClient;
         this.objectMapper = objectMapper;
@@ -61,12 +87,16 @@ public class GeminiService {
         this.matchService = matchService;
         this.matchHub = matchHub;
         this.redisTemplate = redisTemplate;
+        this.commentaryModel = (commentaryModel == null || commentaryModel.isBlank())
+                ? properties.gemini().model()
+                : commentaryModel.trim();
     }
 
     /**
      * Strictly non-blocking async commentary worker fired AFTER DB commit.
-     * Generates BOTH English and Desi Hinglish 1-liners strictly from this ball's data only,
-     * saves both to DB, and broadcasts { "type": "commentary", "matchId", "seq", "commentary", "commentaryHinglish" }.
+     * Viewer-gated: when {@code event.generateAi()} is false (idle simulator tick with 0 viewers),
+     * skips LLM entirely and uses crisp grounded EN + Hinglish + Devanagari fallback templates.
+     * Otherwise calls {@code gemma-4-26b-a4b-it} in a single Gemma-safe user-part JSON request.
      */
     @Async("aiTaskExecutor")
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
@@ -74,16 +104,35 @@ public class GeminiService {
         BallDto ball = event.ball();
         String english = buildFallbackCommentary(ball);
         String hinglish = buildFallbackHinglishCommentary(ball);
+        String devanagari = TtsService.stripOverPrefix(buildFallbackDevanagariCommentary(ball));
 
-        if (properties.gemini().hasApiKey()) {
-            String prompt = buildDualCommentaryPrompt(ball);
-            Optional<String> raw = callGemini(prompt, 0.25, 240);
+        if (event.generateAi() && properties.gemini().hasApiKey()) {
+            String prompt = buildTripleCommentaryPrompt(ball);
+            Optional<String> raw = callModel(commentaryModel, commentaryCooldownUntilMs, prompt, 0.25, 360);
             if (raw.isPresent()) {
-                String[] pair = parseDualCommentary(raw.get(), ball);
-                if (pair != null) {
-                    english = pair[0];
-                    hinglish = pair[1];
+                String[] triple = parseTripleCommentary(objectMapper, raw.get(), ball);
+                if (triple != null) {
+                    english = triple[0];
+                    hinglish = triple[1];
+                    devanagari = TtsService.stripOverPrefix(triple[2]);
                 }
+            }
+        } else if (!event.generateAi()) {
+            log.debug("No active viewers for match {}; using fallback templates for seq {}",
+                    event.matchId(), ball.seq());
+        }
+
+        // Pre-cache Devanagari speech text in Redis so Hinglish TTS requires zero extra LLM hop
+        if (!devanagari.isBlank()) {
+            try {
+                redisTemplate.opsForValue().set(
+                        devanagariCacheKey(event.matchId(), ball.seq()),
+                        devanagari,
+                        DEVANAGARI_TTL
+                );
+            } catch (Exception ex) {
+                log.warn("Redis Devanagari cache write skipped for {} seq {}: {}",
+                        event.matchId(), ball.seq(), ex.getMessage());
             }
         }
 
@@ -91,6 +140,10 @@ public class GeminiService {
         matchHub.broadcastEvent(event.matchId(), WsMessages.CommentaryMessage.of(
                 event.matchId(), ball.seq(), english, hinglish
         ));
+    }
+
+    public static String devanagariCacheKey(String matchId, long seq) {
+        return DEVANAGARI_CACHE_PREFIX + matchId + ":" + seq;
     }
 
     public AskResponse askQuestion(String matchId, String question) {
@@ -258,15 +311,55 @@ public class GeminiService {
         return ModerationResult.allow();
     }
 
+    /**
+     * Converts Romanized Hinglish commentary into natural Devanagari Hindi mixed with
+     * standard English cricket terms strictly for TTS pronunciation.
+     * Falls back to the original string on blank key, timeout, or API failure.
+     */
+    public String convertHinglishToDevanagari(String romanHinglish) {
+        if (romanHinglish == null || romanHinglish.isBlank() || !properties.gemini().hasApiKey()) {
+            return romanHinglish == null ? "" : romanHinglish;
+        }
+        String prompt = """
+                Transliterate this Romanized Hinglish cricket commentary line into natural Devanagari Hindi
+                mixed with standard English cricket terms kept readable for speech.
+                Return ONLY the single converted line with no quotes or extra text.
+                Line: %s
+                """.formatted(romanHinglish.trim());
+        return callGemini(prompt, 0.0, 160)
+                .map(String::trim)
+                .map(s -> s.replaceAll("^\"|\"$", "").trim())
+                .filter(s -> !s.isBlank())
+                .orElse(romanHinglish);
+    }
+
     private Optional<String> callGemini(String prompt, double temperature) {
-        return callGemini(prompt, temperature, 180);
+        return callModel(properties.gemini().model(), mainModelCooldownUntilMs, prompt, temperature, 180);
     }
 
     private Optional<String> callGemini(String prompt, double temperature, int maxOutputTokens) {
+        return callModel(properties.gemini().model(), mainModelCooldownUntilMs, prompt, temperature, maxOutputTokens);
+    }
+
+    private Optional<String> callModel(
+            String modelName,
+            AtomicLong cooldownUntilMs,
+            String prompt,
+            double temperature,
+            int maxOutputTokens
+    ) {
+        long now = System.currentTimeMillis();
+        long until = cooldownUntilMs.get();
+        if (now < until) {
+            log.debug("Skipping {} call — 429 circuit breaker active ({}s left)", modelName, (until - now) / 1000L);
+            return Optional.empty();
+        }
         try {
             AppProperties.Gemini cfg = properties.gemini();
+            // Gemma-safe request format: single user content part, no systemInstruction or responseMimeType
             Map<String, Object> body = Map.of(
                     "contents", List.of(Map.of(
+                            "role", "user",
                             "parts", List.of(Map.of("text", prompt))
                     )),
                     "generationConfig", Map.of(
@@ -278,8 +371,8 @@ public class GeminiService {
             JsonNode root = geminiRestClient.post()
                     .uri(uriBuilder -> uriBuilder
                             .path("/v1beta/models/{model}:generateContent")
-                            .queryParam("key", cfg.apiKey())
-                            .build(cfg.model()))
+                            .build(modelName))
+                    .header("x-goog-api-key", cfg.apiKey())
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(body)
                     .retrieve()
@@ -293,19 +386,30 @@ public class GeminiService {
                 return Optional.empty();
             }
             return Optional.of(textNode.asText());
+        } catch (HttpClientErrorException.TooManyRequests ex) {
+            cooldownUntilMs.set(System.currentTimeMillis() + RATE_LIMIT_COOLDOWN_MS);
+            log.warn("Model {} hit 429; opening 60s circuit breaker and falling back cleanly", modelName);
+            return Optional.empty();
         } catch (Exception ex) {
-            log.warn("Gemini API call failed, falling back cleanly: {}", ex.getMessage());
+            String msg = ex.getMessage() == null ? "" : ex.getMessage();
+            if (msg.contains("429") || msg.contains("RESOURCE_EXHAUSTED")) {
+                cooldownUntilMs.set(System.currentTimeMillis() + RATE_LIMIT_COOLDOWN_MS);
+                log.warn("Model {} hit 429; opening 60s circuit breaker and falling back cleanly", modelName);
+            } else {
+                log.warn("Model {} API call failed, falling back cleanly: {}", modelName, msg);
+            }
             return Optional.empty();
         }
     }
 
-    private String buildDualCommentaryPrompt(BallDto ball) {
+    private String buildTripleCommentaryPrompt(BallDto ball) {
         int displayOver = Math.max(0, ball.over() - 1);
         return """
-                Return ONLY a raw JSON object {"en":"...","hinglish":"..."} with no markdown fences.
-                Write ONE energetic cricket commentary line (max 20 words each) strictly from this ball's data only.
-                - "en": crisp Pro Broadcast English starting with "%d.%d ".
-                - "hinglish": authentic, energetic Indian TV broadcast Desi Hinglish (Roman script) starting with "%d.%d ".
+                Return ONLY a raw JSON object {"en":"...","hinglish":"...","hinglishDevanagari":"..."} with no markdown fences.
+                Write ONE punchy TV broadcast sentence (strictly 8-14 words) with natural punctuation (!, —, ...) strictly from this ball's data.
+                - "en": crisp broadcast English starting with "%d.%d ".
+                - "hinglish": energetic Romanized Indian broadcast Hinglish starting with "%d.%d ".
+                - "hinglishDevanagari": the EXACT SAME Hinglish sentence written in natural Devanagari Hindi mixed with standard English cricket terms (four, six, cover, yorker, out, dot ball, player names), NO numeric over prefix.
                 Do NOT invent any facts not listed below.
                 Over %d.%d | Bowler: %s | Batsman: %s | RunsBat: %d | Extras: %d (%s) | Wicket: %s%s
                 """.formatted(
@@ -322,15 +426,22 @@ public class GeminiService {
         );
     }
 
-    private String[] parseDualCommentary(String raw, BallDto ball) {
+    static String[] parseTripleCommentary(ObjectMapper mapper, String raw, BallDto ball) {
         try {
             String cleaned = raw.trim();
             if (cleaned.startsWith("```")) {
                 cleaned = cleaned.replaceAll("^```(?:json)?\\s*", "").replaceAll("\\s*```$", "").trim();
             }
-            JsonNode node = objectMapper.readTree(cleaned);
+            // Defensively slice outermost JSON object in case Gemma adds brief wrapper text
+            int firstBrace = cleaned.indexOf('{');
+            int lastBrace = cleaned.lastIndexOf('}');
+            if (firstBrace >= 0 && lastBrace > firstBrace) {
+                cleaned = cleaned.substring(firstBrace, lastBrace + 1);
+            }
+            JsonNode node = mapper.readTree(cleaned);
             String en = node.path("en").asText("").trim();
             String hi = node.path("hinglish").asText("").trim();
+            String dev = node.path("hinglishDevanagari").asText("").trim();
             String prefix = Math.max(0, ball.over() - 1) + "." + ball.ballInOver() + " ";
             if (en.isEmpty()) {
                 en = buildFallbackCommentary(ball);
@@ -342,30 +453,33 @@ public class GeminiService {
             } else if (!hi.startsWith(prefix)) {
                 hi = prefix + hi;
             }
-            return new String[]{en, hi};
+            if (dev.isEmpty()) {
+                dev = buildFallbackDevanagariCommentary(ball);
+            }
+            return new String[]{en, hi, dev};
         } catch (Exception ex) {
-            log.warn("Failed to parse dual EN/Hinglish commentary JSON, using grounded fallback: {}", ex.getMessage());
+            log.warn("Failed to parse EN/Hinglish/Devanagari commentary JSON, using grounded fallback: {}", ex.getMessage());
             return null;
         }
     }
 
-    private String buildFallbackCommentary(BallDto ball) {
+    static String buildFallbackCommentary(BallDto ball) {
         String label = Math.max(0, ball.over() - 1) + "." + ball.ballInOver();
         if (ball.isWicket()) {
-            return label + " WICKET! " + ball.bowler() + " dismisses " + ball.batsman()
-                    + " (" + ball.wicketType() + ").";
+            return label + " WICKET! " + ball.bowler() + " strikes — " + ball.batsman()
+                    + " is out (" + ball.wicketType() + ")!";
         }
         if (ball.extrasType() == ExtraType.WIDE) {
-            return label + " Wide ball from " + ball.bowler() + ", " + ball.extrasRuns() + " extra run(s).";
+            return label + " Wide ball from " + ball.bowler() + " — " + ball.extrasRuns() + " extra!";
         }
         if (ball.extrasType() == ExtraType.NO_BALL) {
-            return label + " No ball from " + ball.bowler() + ", " + ball.totalRuns() + " run(s) added.";
+            return label + " No ball! " + ball.totalRuns() + " run(s) added off " + ball.bowler() + ".";
         }
         return switch (ball.runsBat()) {
-            case 6 -> label + " SIX! " + ball.batsman() + " sends " + ball.bowler() + " over the boundary!";
-            case 4 -> label + " FOUR! " + ball.batsman() + " finds the fence off " + ball.bowler() + ".";
-            case 0 -> label + " Dot ball — " + ball.bowler() + " keeps it tight to " + ball.batsman() + ".";
-            default -> label + " " + ball.batsman() + " takes " + ball.runsBat() + " run(s) off " + ball.bowler() + ".";
+            case 6 -> label + " SIX! " + ball.batsman() + " launches " + ball.bowler() + " miles over!";
+            case 4 -> label + " FOUR! " + ball.batsman() + " cracks " + ball.bowler() + " to the fence!";
+            case 0 -> label + " Dot ball — " + ball.bowler() + " keeps " + ball.batsman() + " quiet.";
+            default -> label + " " + ball.batsman() + " tucks " + ball.runsBat() + " run(s) off " + ball.bowler() + ".";
         };
     }
 
@@ -374,32 +488,63 @@ public class GeminiService {
         if (ball.isWicket()) {
             String dismissal = ball.wicketType() != null ? ball.wicketType().name() : "OUT";
             return label + " ARRE WICKET! " + ball.bowler() + " ne " + ball.batsman()
-                    + " ko chalta kiya (" + dismissal + ") — stadium mein hungama!";
+                    + " ko " + dismissal + " kiya!";
         }
         if (ball.extrasType() == ExtraType.WIDE) {
-            return label + " Wide ball! " + ball.bowler() + " bhatke line se, "
-                    + ball.extrasRuns() + " extra run mila.";
+            return label + " Wide ball! " + ball.bowler() + " ki line bhatki — "
+                    + ball.extrasRuns() + " extra!";
         }
         if (ball.extrasType() == ExtraType.NO_BALL) {
-            return label + " No ball! " + ball.bowler() + " ki galti, "
-                    + ball.totalRuns() + " run khate mein jude.";
+            return label + " No ball! " + ball.bowler() + " ki galti — "
+                    + ball.totalRuns() + " run mile!";
         }
         if (ball.extrasType() == ExtraType.BYE || ball.extrasType() == ExtraType.LEG_BYE) {
-            return label + " Extra " + ball.extrasRuns() + " run ("
-                    + ball.extrasType().name().toLowerCase(Locale.ROOT).replace('_', ' ')
-                    + ") — " + ball.batsman() + " ne daud kar chura liya!";
+            return label + " Extra " + ball.extrasRuns() + " run — " + ball.batsman()
+                    + " ne daud kar chura liya!";
         }
         return switch (ball.runsBat()) {
-            case 6 -> label + " DHAMAKEDAR CHHAKKA! " + ball.batsman() + " ne " + ball.bowler()
-                    + " ki gend ko seedha boundary ke paar pahuncha diya!";
-            case 4 -> label + " KYA SHOT, CHAUKA! " + ball.batsman() + " ne " + ball.bowler()
-                    + " par zabardast boundary jaddi!";
-            case 0 -> label + " Dot ball — " + ball.bowler() + " ka tight spell jaari, "
-                    + ball.batsman() + " ko bandh kar rakha.";
-            case 1 -> label + " Halka haath se single — " + ball.batsman()
-                    + " ne strike rotate kiya " + ball.bowler() + " ke khilaaf.";
-            default -> label + " " + ball.batsman() + " ne " + ball.bowler()
-                    + " par badiya daud laga kar " + ball.runsBat() + " runs bator liye!";
+            case 6 -> label + " DHAMAKEDAR SIX! " + ball.batsman() + " ne " + ball.bowler()
+                    + " ko boundary paar bheja!";
+            case 4 -> label + " KYA SHOT, FOUR! " + ball.batsman() + " ne " + ball.bowler()
+                    + " par chauka jadda!";
+            case 0 -> label + " Dot ball — " + ball.bowler() + " ne " + ball.batsman()
+                    + " ko bandh rakha!";
+            case 1 -> label + " Quick single — " + ball.batsman()
+                    + " ne strike rotate kiya!";
+            default -> label + " Badiya running — " + ball.batsman() + " ne "
+                    + ball.runsBat() + " runs bator liye!";
+        };
+    }
+
+    static String buildFallbackDevanagariCommentary(BallDto ball) {
+        if (ball.isWicket()) {
+            String dismissal = ball.wicketType() != null ? ball.wicketType().name() : "out";
+            return "अरे wicket! " + ball.bowler() + " ने " + ball.batsman()
+                    + " को " + dismissal + " किया!";
+        }
+        if (ball.extrasType() == ExtraType.WIDE) {
+            return "Wide ball! " + ball.bowler() + " की line भटकी — "
+                    + ball.extrasRuns() + " extra!";
+        }
+        if (ball.extrasType() == ExtraType.NO_BALL) {
+            return "No ball! " + ball.bowler() + " की गलती — "
+                    + ball.totalRuns() + " run मिले!";
+        }
+        if (ball.extrasType() == ExtraType.BYE || ball.extrasType() == ExtraType.LEG_BYE) {
+            return "Extra " + ball.extrasRuns() + " run — " + ball.batsman()
+                    + " ने दौड़ कर चुरा लिया!";
+        }
+        return switch (ball.runsBat()) {
+            case 6 -> "धमाकेदार six! " + ball.batsman() + " ने " + ball.bowler()
+                    + " को boundary पार भेजा!";
+            case 4 -> "क्या shot, four! " + ball.batsman() + " ने " + ball.bowler()
+                    + " पर चौका जड़ा!";
+            case 0 -> "Dot ball — " + ball.bowler() + " ने " + ball.batsman()
+                    + " को बाँध रखा!";
+            case 1 -> "Quick single — " + ball.batsman()
+                    + " ने strike rotate किया!";
+            default -> "बढ़िया running — " + ball.batsman() + " ने "
+                    + ball.runsBat() + " runs बटोर लिए!";
         };
     }
 }
